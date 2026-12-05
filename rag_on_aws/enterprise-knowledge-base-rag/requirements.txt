@@ -1,8 +1,11 @@
-fastapi==0.111.0
-uvicorn[standard]==0.29.0
-pydantic==2.7.1
-boto3==1.34.100
-botocore==1.34.100
-python-multipart==0.0.9
-urllib3==2.2.1
-python-dotenv==1.0.1
+# Runtime dependencies (Python 3.11+)
+anthropic[bedrock]==2.17.0     # Claude on Amazon Bedrock (AnthropicBedrockMantle) + refusal fallback middleware
+mcp==2.3.0                     # MCP client (federated SaaS retrieval) and server (exposes the RAG over MCP)
+boto3==1.44.19                 # Bedrock Knowledge Bases, Rerank, Guardrails, AgentCore Identity, S3, DynamoDB
+fastapi==0.165.2
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pyjwt[crypto]==2.15.1          # OIDC access token validation
+python-multipart==0.0.34       # document uploads
+pyyaml==6.0.4
+python-dotenv==1.2.4
