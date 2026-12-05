@@ -14,7 +14,6 @@
 Every route except /health and /ready requires an OIDC bearer token.
 """
 
-from __future__ import annotations
 
 import dataclasses
 import json
