@@ -1,0 +1,14 @@
+app_name: LogInsight Auto-Responder
+aws_region: us-east-1
+aws_services:
+- lambda
+- opensearch
+- cloudwatch
+- s3
+- bedrock
+- eventbridge
+- secretsmanager
+llm_config:
+  max_tokens: 2048
+  model: anthropic.claude-3-sonnet-20240229-v1:0
+  temperature: 0.7

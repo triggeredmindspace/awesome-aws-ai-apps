@@ -1,0 +1,289 @@
+```yaml
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  CloudFormation template for LogInsight Auto‑Responder.
+  Deploys a Lambda function that processes log events, stores data in OpenSearch,
+  uses Bedrock for AI response generation, and orchestrates via EventBridge.
+  Includes S3 bucket for code/artifacts, Secrets Manager for credentials,
+  CloudWatch for logging/metrics, and necessary IAM roles with least‑privilege permissions.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "General Configuration"
+        Parameters:
+          - Environment
+          - LogLevel
+      - Label:
+          default: "Lambda Configuration"
+        Parameters:
+          - LambdaRuntime
+          - LambdaHandler
+          - LambdaMemorySize
+          - LambdaTimeout
+      - Label:
+          default: "OpenSearch Configuration"
+        Parameters:
+          - OpenSearchDomainName
+          - OpenSearchInstanceType
+          - OpenSearchInstanceCount
+      - Label:
+          default: "Bedrock Configuration"
+        Parameters:
+          - BedrockModelId
+      - Label:
+          default: "S3 Configuration"
+        Parameters:
+          - CodeS3Bucket
+          - CodeS3Key
+      - Label:
+          default: "Secrets Configuration"
+        Parameters:
+          - SecretsName
+    ParameterLabels:
+      Environment:
+        default: "Deployment environment (e.g., dev, prod)"
+      LogLevel:
+        default: "Lambda log level (INFO, DEBUG, etc.)"
+      LambdaRuntime:
+        default: "Lambda runtime (e.g., python3.11)"
+      LambdaHandler:
+        default: "Lambda handler (e.g., app.handler)"
+      LambdaMemorySize:
+        default: "Memory (MB) for Lambda"
+      LambdaTimeout:
+        default: "Timeout (seconds) for Lambda"
+      OpenSearchDomainName:
+        default: "OpenSearch domain name"
+      OpenSearchInstanceType:
+        default: "OpenSearch instance type (e.g., t3.small.search)"
+      OpenSearchInstanceCount:
+        default: "Number of OpenSearch instances"
+      BedrockModelId:
+        default: "Bedrock model identifier (e.g., amazon.titan-text-lite-v1)"
+      CodeS3Bucket:
+        default: "S3 bucket containing Lambda code"
+      CodeS3Key:
+        default: "S3 object key for Lambda zip package"
+      SecretsName:
+        default: "Name of Secrets Manager secret for external credentials"
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    Description: Deployment environment tag.
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARN, ERROR]
+    Description: Lambda log verbosity.
+  LambdaRuntime:
+    Type: String
+    Default: python3.11
+    Description: Runtime for the Lambda function.
+  LambdaHandler:
+    Type: String
+    Default: app.handler
+    Description: Handler for the Lambda function.
+  LambdaMemorySize:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 3008
+    Description: Memory size for Lambda (MB).
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    MinValue: 3
+    MaxValue: 900
+    Description: Timeout for Lambda (seconds).
+  OpenSearchDomainName:
+    Type: String
+    Default: loginsight-opensearch
+    Description: Name of the OpenSearch domain.
+  OpenSearchInstanceType:
+    Type: String
+    Default: t3.small.search
+    Description: Instance type for OpenSearch data nodes.
+  OpenSearchInstanceCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+    Description: Number of OpenSearch data nodes.
+  BedrockModelId:
+    Type: String
+    Default: amazon.titan-text-lite-v1
+    Description: Bedrock model to use for auto‑response generation.
+  CodeS3Bucket:
+    Type: String
+    Description: S3 bucket containing the Lambda deployment package.
+  CodeS3Key:
+    Type: String
+    Description: S3 key (object name) for the Lambda zip file.
+  SecretsName:
+    Type: String
+    Default: loginsight/credentials
+    Description: Name of the Secrets Manager secret storing external service credentials.
+
+Mappings:
+  TagMap:
+    Environment:
+      dev: Development
+      prod: Production
+      test: Test
+
+Resources:
+
+  # -------------------------------------------------
+  # S3 Bucket for Lambda code (optional if bucket already exists)
+  # -------------------------------------------------
+  CodeBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Ref CodeS3Bucket
+      Tags:
+        - Key: Project
+          Value: LogInsightAutoResponder
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------
+  # Secrets Manager secret (if not pre‑created)
+  # -------------------------------------------------
+  LogInsightSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Ref SecretsName
+      Description: Credentials used by the Auto‑Responder Lambda.
+      Tags:
+        - Key: Project
+          Value: LogInsightAutoResponder
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------
+  # OpenSearch Domain
+  # -------------------------------------------------
+  OpenSearchDomain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: !Ref OpenSearchDomainName
+      EngineVersion: OpenSearch_2.11
+      ClusterConfig:
+        InstanceType: !Ref OpenSearchInstanceType
+        InstanceCount: !Ref OpenSearchInstanceCount
+        ZoneAwarenessEnabled: true
+        ZoneAwarenessConfig:
+          AvailabilityZoneCount: 2
+      EBSOptions:
+        EBSEnabled: true
+        VolumeSize: 20
+        VolumeType: gp2
+      NodeToNodeEncryptionOptions:
+        Enabled: true
+      EncryptionAtRestOptions:
+        Enabled: true
+      DomainEndpointOptions:
+        EnforceHTTPS: true
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: '*'
+            Action: es:ESHttp*
+            Resource: !Sub arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/${OpenSearchDomainName}/*
+            Condition:
+              IpAddress:
+                aws:SourceIp: 0.0.0.0/0   # Replace with tighter CIDR in production
+      Tags:
+        - Key: Project
+          Value: LogInsightAutoResponder
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------
+  # IAM Role for Lambda
+  # -------------------------------------------------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-LambdaRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LogInsightLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Access to OpenSearch
+              - Effect: Allow
+                Action:
+                  - es:ESHttpPost
+                  - es:ESHttpPut
+                  - es:ESHttpGet
+                Resource: !Sub arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/${OpenSearchDomainName}/*
+              # Access to Bedrock
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: '*'
+              # Read secret
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref LogInsightSecret
+              # EventBridge put events (if Lambda needs to emit)
+              - Effect: Allow
+                Action:
+                  - events:PutEvents
+                Resource: '*'
+      Tags:
+        - Key: Project
+          Value: LogInsightAutoResponder
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------
+  # Lambda Function
+  # -------------------------------------------------
+  LogInsightFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-Responder-${Environment}'
+      Runtime: !Ref LambdaRuntime
+      Handler: !Ref LambdaHandler
+      Code:
+        S3Bucket: !Ref CodeS3Bucket
+        S3Key: !Ref CodeS3Key
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeout
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchDomain.DomainEndpoint
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          SECRET_NAME: !Ref LogInsightSecret
+      Tags:
+        - Key: Project
+          Value: LogInsightAutoResponder
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------
+  # CloudWatch Log Group (optional explicit retention)
+  # -------------------------------------------------
+  LogInsightLogGroup:
