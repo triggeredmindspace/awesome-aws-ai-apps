@@ -1,4 +1,3 @@
-```python
 import asyncio
 import base64
 import json
@@ -27,6 +26,8 @@ from pydantic import BaseModel, Field, validator
 import uvicorn
 import bleach
 
+# Initialize logger
+logger = logging.getLogger(__name__)
 
 # ==================== AWS Configuration and Validation ====================
 class AWSClientManager:
