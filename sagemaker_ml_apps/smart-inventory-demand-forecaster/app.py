@@ -1,9 +1,8 @@
-```python
 import os
 import json
 import logging
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
 from decimal import Decimal
 from enum import Enum
 import re
@@ -389,3 +388,259 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
             
         except pd.errors.ParserError as e:
             logger.error(f"CSV parsing error for {product_id}: {str(e)}")
+            raise ValueError(f"Could not parse historical data for {product_id}")
+
+    except ClientError as e:
+        code = e.response.get('Error', {}).get('Code', '')
+        if code in ('NoSuchKey', '404'):
+            logger.warning(f"No historical data for {product_id} in {warehouse_id}")
+            return pd.DataFrame(columns=['date', 'demand', 'price', 'promotions'])
+        logger.error(f"S3 error loading historical data: {str(e)}")
+        raise
+
+
+# ==================== Forecasting ====================
+SAGEMAKER_ENDPOINT_NAME = os.getenv('SAGEMAKER_ENDPOINT_NAME', '')
+MIN_HISTORICAL_DAYS = int(os.getenv('MIN_HISTORICAL_DAYS', '14'))
+CONFIDENCE_INTERVAL = float(os.getenv('CONFIDENCE_INTERVAL', '0.95'))
+
+
+def statistical_forecast(df: pd.DataFrame, horizon: int, confidence: float = CONFIDENCE_INTERVAL) -> pd.DataFrame:
+    """Day-of-week-seasonal exponential smoothing; used when no SageMaker endpoint is available."""
+    series = df.set_index('date')['demand'].astype(float).resample('D').sum()
+    if len(series) < MIN_HISTORICAL_DAYS:
+        raise ValueError(f"Need at least {MIN_HISTORICAL_DAYS} days of history, got {len(series)}")
+    level = series.ewm(alpha=0.3, adjust=False).mean().iloc[-1]
+    overall = series.mean() or 1.0
+    weekday_factor = (series.groupby(series.index.dayofweek).mean() / overall).reindex(range(7)).fillna(1.0)
+    residual_std = float((series - series.rolling(7, min_periods=1).mean()).std() or 0.0)
+    z = float(stats.norm.ppf(0.5 + confidence / 2))
+    dates = pd.date_range(series.index[-1] + timedelta(days=1), periods=horizon, freq='D')
+    mean = np.array([level * weekday_factor[d.dayofweek] for d in dates])
+    width = z * residual_std * np.sqrt(np.arange(1, horizon + 1) / 7 + 1)
+    return pd.DataFrame({'date': dates, 'mean': np.maximum(mean, 0),
+                         'lower': np.maximum(mean - width, 0), 'upper': mean + width})
+
+
+def sagemaker_forecast(df: pd.DataFrame, horizon: int) -> Optional[pd.DataFrame]:
+    """Query a DeepAR endpoint; returns None if not configured or the call fails."""
+    if not SAGEMAKER_ENDPOINT_NAME:
+        return None
+    series = df.set_index('date')['demand'].astype(float).resample('D').sum()
+    payload = {
+        'instances': [{'start': str(series.index[0].date()), 'target': series.tolist()}],
+        'configuration': {'num_samples': 100, 'output_types': ['mean', 'quantiles'],
+                          'quantiles': ['0.05', '0.5', '0.95']},
+    }
+    try:
+        resp = sagemaker_runtime.invoke_endpoint(EndpointName=SAGEMAKER_ENDPOINT_NAME,
+                                                 ContentType='application/json', Body=json.dumps(payload))
+        pred = json.loads(resp['Body'].read())['predictions'][0]
+    except Exception as e:
+        logger.warning(f"SageMaker forecast failed, falling back to statistical model: {e}")
+        return None
+    dates = pd.date_range(series.index[-1] + timedelta(days=1), periods=len(pred['mean']), freq='D')
+    out = pd.DataFrame({'date': dates, 'mean': pred['mean'],
+                        'lower': pred['quantiles']['0.05'], 'upper': pred['quantiles']['0.95']})
+    return out.head(horizon)
+
+
+def make_forecast(df: pd.DataFrame, horizon: int) -> Tuple[pd.DataFrame, str]:
+    forecast = sagemaker_forecast(df, horizon)
+    if forecast is not None:
+        return forecast, 'sagemaker-deepar'
+    return statistical_forecast(df, horizon), 'exponential-smoothing'
+
+
+def calculate_reorder(product_id: str, warehouse_id: str, current_stock: int, daily_demand: pd.Series,
+                      lead_time_days: int, service_level: float = 0.95, order_cost: float = 50.0,
+                      holding_cost_per_unit_year: float = 2.0) -> ReorderCalculation:
+    avg = float(daily_demand.mean()) if len(daily_demand) else 0.0
+    std = float(daily_demand.std()) if len(daily_demand) > 1 else 0.0
+    z = float(stats.norm.ppf(service_level))
+    safety = int(np.ceil(z * std * np.sqrt(lead_time_days)))
+    reorder_point = int(np.ceil(avg * lead_time_days + safety))
+    annual = avg * 365
+    eoq = int(np.ceil(np.sqrt(2 * annual * order_cost / holding_cost_per_unit_year))) if annual > 0 else 0
+    return ReorderCalculation(product_id=product_id, warehouse_id=warehouse_id, current_stock=current_stock,
+                              average_daily_demand=round(avg, 3), lead_time_days=lead_time_days,
+                              safety_stock=safety, reorder_point=reorder_point, economic_order_quantity=eoq)
+
+
+def detect_anomalies(df: pd.DataFrame, product_id: str, warehouse_id: str,
+                     threshold: float = 3.0) -> List[AnomalyDetection]:
+    series = df.set_index('date')['demand'].astype(float).resample('D').sum()
+    expected = series.rolling(14, min_periods=7).median().shift(1)
+    mad = (series - expected).abs().rolling(14, min_periods=7).median().shift(1).replace(0, np.nan)
+    scores = ((series - expected) / (1.4826 * mad)).fillna(0.0)
+    return [AnomalyDetection(product_id=product_id, warehouse_id=warehouse_id, date=d.to_pydatetime(),
+                             expected_demand=float(expected[d]), actual_demand=float(series[d]),
+                             anomaly_score=round(float(scores[d]), 3), is_anomaly=True)
+            for d in scores.index if abs(scores[d]) >= threshold]
+
+
+def build_alert(calc: ReorderCalculation) -> Optional[InventoryAlert]:
+    stock, rp = calc.current_stock, calc.reorder_point
+    if stock <= calc.safety_stock:
+        severity, msg = AlertSeverity.CRITICAL, "Stock is at or below safety stock"
+    elif stock <= rp:
+        severity, msg = AlertSeverity.HIGH, "Stock is below the reorder point"
+    elif rp and stock > 3 * (rp + calc.economic_order_quantity):
+        severity, msg = AlertSeverity.LOW, "Possible overstock"
+    else:
+        return None
+    return InventoryAlert(product_id=calc.product_id, warehouse_id=calc.warehouse_id, current_stock=stock,
+                          reorder_point=rp, severity=severity, message=msg)
+
+
+# ==================== Claude on Bedrock ====================
+BEDROCK_MODEL_ID = os.getenv('BEDROCK_MODEL_ID', 'anthropic.claude-sonnet-5-5')
+LLM_MAX_TOKENS = int(os.getenv('LLM_MAX_TOKENS', '2048'))
+_claude_client = None
+
+
+def get_claude_client():
+    global _claude_client
+    if _claude_client is None:
+        from anthropic import AnthropicBedrockMantle
+        _claude_client = AnthropicBedrockMantle(aws_region=AWS_REGION)
+    return _claude_client
+
+
+INSIGHTS_SYSTEM_PROMPT = (
+    "You are an inventory planner. Given forecast and stock figures, write a short briefing for a "
+    "warehouse manager: what demand is expected, whether to reorder now and how much, and any risk "
+    "worth watching. Use only the numbers provided; 120 words at most, plain prose."
+)
+
+
+def generate_insights(context: Dict[str, Any]) -> str:
+    response = get_claude_client().messages.create(
+        model=BEDROCK_MODEL_ID,
+        max_tokens=LLM_MAX_TOKENS,
+        system=INSIGHTS_SYSTEM_PROMPT,
+        output_config={'effort': 'low'},
+        messages=[{'role': 'user', 'content': json.dumps(context, default=str)}],
+    )
+    if response.stop_reason == 'refusal':
+        raise RuntimeError("Claude declined to generate insights")
+    return ''.join(b.text for b in response.content if b.type == 'text').strip()
+
+
+# ==================== API ====================
+class ReorderRequest(BaseModel):
+    product_id: str
+    warehouse_id: str
+    current_stock: int = Field(..., ge=0)
+    lead_time_days: int = Field(7, ge=1, le=180)
+    service_level: float = Field(0.95, gt=0.5, lt=1.0)
+
+
+class InsightsRequest(ReorderRequest):
+    forecast_horizon: int = Field(30, ge=1, le=365)
+
+
+def _load_or_404(product_id: str, warehouse_id: str) -> pd.DataFrame:
+    try:
+        df = load_historical_data(sanitize_string(product_id, 128), sanitize_string(warehouse_id, 128))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if df.empty:
+        raise HTTPException(status_code=404, detail="No historical data for this product/warehouse")
+    return df
+
+
+def _daily(df: pd.DataFrame) -> pd.Series:
+    return df.set_index('date')['demand'].astype(float).resample('D').sum()
+
+
+def _forecast_payload(forecast: pd.DataFrame, include_ci: bool) -> List[Dict[str, Any]]:
+    rows = []
+    for r in forecast.itertuples():
+        row = {'date': r.date.date().isoformat(), 'demand': round(float(r.mean), 2)}
+        if include_ci:
+            row.update({'lower': round(float(r.lower), 2), 'upper': round(float(r.upper), 2)})
+        rows.append(row)
+    return rows
+
+
+@app.get('/health')
+def health():
+    return {'status': 'healthy', 'forecast_backend': 'sagemaker' if SAGEMAKER_ENDPOINT_NAME else 'statistical',
+            'model': BEDROCK_MODEL_ID}
+
+
+@app.post('/forecast')
+def forecast(req: ForecastRequest):
+    df = _load_or_404(req.product_id, req.warehouse_id)
+    try:
+        result, method = make_forecast(df, req.forecast_horizon)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    total = float(result['mean'].sum())
+    publish_cloudwatch_metric('ForecastsGenerated', 1)
+    store_in_opensearch('forecasts', {'product_id': req.product_id, 'warehouse_id': req.warehouse_id,
+                                      'method': method, 'total_demand': total,
+                                      'generated_at': datetime.utcnow().isoformat()})
+    return {'product_id': req.product_id, 'warehouse_id': req.warehouse_id, 'method': method,
+            'total_forecast_demand': round(total, 2),
+            'forecast': _forecast_payload(result, req.include_confidence_intervals)}
+
+
+@app.post('/reorder', response_model=ReorderCalculation)
+def reorder(req: ReorderRequest):
+    df = _load_or_404(req.product_id, req.warehouse_id)
+    calc = calculate_reorder(req.product_id, req.warehouse_id, req.current_stock, _daily(df).tail(90),
+                             req.lead_time_days, req.service_level)
+    alert = build_alert(calc)
+    if alert:
+        publish_event('InventoryAlert', alert.model_dump())
+    return calc
+
+
+@app.post('/what-if')
+def what_if(scenario: WhatIfScenario, current_stock: int = Query(..., ge=0)):
+    df = _load_or_404(scenario.product_id, scenario.warehouse_id)
+    result, method = make_forecast(df, scenario.duration_days)
+    baseline = float(result['mean'].sum())
+    adjusted = baseline * scenario.demand_multiplier
+    remaining = current_stock - adjusted
+    daily = adjusted / scenario.duration_days
+    return {'scenario': scenario.scenario_name, 'method': method, 'baseline_demand': round(baseline, 2),
+            'scenario_demand': round(adjusted, 2), 'projected_ending_stock': round(remaining, 2),
+            'stockout_expected': remaining < 0,
+            'days_of_cover': round(current_stock / daily, 1) if daily > 0 else None}
+
+
+@app.get('/anomalies', response_model=List[AnomalyDetection])
+def anomalies(product_id: str, warehouse_id: str, threshold: float = Query(3.0, ge=1.0, le=10.0)):
+    df = _load_or_404(product_id, warehouse_id)
+    found = detect_anomalies(df, product_id, warehouse_id, threshold)
+    if found:
+        publish_cloudwatch_metric('DemandAnomalies', len(found))
+    return found
+
+
+@app.post('/insights')
+def insights(req: InsightsRequest):
+    df = _load_or_404(req.product_id, req.warehouse_id)
+    result, method = make_forecast(df, req.forecast_horizon)
+    calc = calculate_reorder(req.product_id, req.warehouse_id, req.current_stock, _daily(df).tail(90),
+                             req.lead_time_days, req.service_level)
+    alert = build_alert(calc)
+    context = {'reorder': calc.model_dump(), 'forecast_method': method,
+               'forecast_horizon_days': req.forecast_horizon,
+               'forecast_total_demand': round(float(result['mean'].sum()), 1),
+               'forecast_peak_day': result.loc[result['mean'].idxmax(), 'date'].date().isoformat(),
+               'alert': alert.model_dump() if alert else None}
+    try:
+        narrative = generate_insights(context)
+    except Exception as e:
+        logger.error(f"Insight generation failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not generate insights")
+    return {**context, 'insights': narrative}
+
+
+if __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host=os.getenv('HOST', '0.0.0.0'), port=int(os.getenv('PORT', '8000')))

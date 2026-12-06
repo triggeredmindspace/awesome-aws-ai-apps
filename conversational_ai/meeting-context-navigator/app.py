@@ -1,23 +1,22 @@
-```python
 import os
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, asdict
 from enum import Enum
+
 import boto3
 from botocore.exceptions import ClientError
-import streamlit as st
-from langchain.embeddings import BedrockEmbeddings
-from langchain.llms.bedrock import Bedrock
-from langchain.vectorstores import OpenSearchVectorSearch
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.chains import ConversationalRetrievalChain
-from langchain.memory import ConversationBufferMemory
-from langchain.prompts import PromptTemplate
-from langchain.schema import Document
+from fastapi import FastAPI, HTTPException, Header
+from pydantic import BaseModel, Field
+from langchain_aws import BedrockEmbeddings
+from langchain_community.vectorstores import OpenSearchVectorSearch
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
 from opensearchpy import OpenSearch, RequestsHttpConnection, AWSV4SignerAuth
 
 # Configure logging
@@ -307,13 +306,13 @@ class DynamoDBManager:
                         'pk': f"MEETING#{item.meeting_id}",
                         'sk': f"ACTION#{item.action_id}",
                         'gsi1pk': f"ASSIGNEE#{item.assignee}",
-                        'gsi1sk': item.due_date.isoformat() if item.due_date else None,
+                        'gsi1sk': item.due_date.isoformat() if item.due_date else 'NO_DUE_DATE',
                         'action_id': item.action_id,
                         'meeting_id': item.meeting_id,
                         'description': item.description,
                         'assignee': item.assignee,
                         'status': item.status,
-                        'timestamp': item.timestamp,
+                        'timestamp': Decimal(str(item.timestamp)),
                         'context': item.context
                     }
                     batch.put_item(Item=dynamo_item)
@@ -338,7 +337,7 @@ class DynamoDBManager:
                         'meeting_id': decision.meeting_id,
                         'description': decision.description,
                         'decision_maker': decision.decision_maker,
-                        'timestamp': decision.timestamp,
+                        'timestamp': Decimal(str(decision.timestamp)),
                         'context': decision.context,
                         'impact': decision.impact
                     }
@@ -415,19 +414,319 @@ class DynamoDBManager:
             return []
 
 
+BEDROCK_MODEL_ID = os.environ.get('BEDROCK_MODEL_ID', 'anthropic.claude-sonnet-5-5')
+LLM_MAX_TOKENS = int(os.environ.get('LLM_MAX_TOKENS', '4096'))
+
+
+def _extract_json(text: str) -> Dict[str, Any]:
+    start, end = text.find('{'), text.rfind('}')
+    if start == -1 or end == -1:
+        raise ValueError("Model response did not contain JSON")
+    return json.loads(text[start:end + 1])
+
+
+def _parse_timestamp(value: Any) -> float:
+    """Convert 'HH:MM:SS' / 'MM:SS' / seconds into seconds from meeting start."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        parts = [float(p) for p in str(value).split(':')]
+    except ValueError:
+        return 0.0
+    seconds = 0.0
+    for p in parts:
+        seconds = seconds * 60 + p
+    return seconds
+
+
+class ClaudeClient:
+    """Thin wrapper over the Anthropic SDK's Bedrock (Mantle) client."""
+
+    def __init__(self, region: str, model_id: str = BEDROCK_MODEL_ID,
+                 max_tokens: int = LLM_MAX_TOKENS, client: Any = None):
+        self.region = region
+        self.model_id = model_id
+        self.max_tokens = max_tokens
+        self._client = client
+
+    @property
+    def client(self):
+        if self._client is None:
+            from anthropic import AnthropicBedrockMantle
+            self._client = AnthropicBedrockMantle(aws_region=self.region)
+        return self._client
+
+    def complete(self, system: str, user: str, effort: str = 'medium') -> str:
+        response = self.client.messages.create(
+            model=self.model_id,
+            max_tokens=self.max_tokens,
+            system=system,
+            output_config={'effort': effort},
+            messages=[{'role': 'user', 'content': user}],
+        )
+        if response.stop_reason == 'refusal':
+            raise RuntimeError("Claude declined this request")
+        return ''.join(b.text for b in response.content if b.type == 'text')
+
+
+EXTRACTION_SYSTEM_PROMPT = """You read meeting transcripts and pull out what people will need later.
+Return JSON only:
+{"summary": "3-5 sentences", "topics": ["..."],
+ "action_items": [{"description": "...", "assignee": "name or Unassigned", "due_date": "YYYY-MM-DD or null",
+                   "timestamp": "HH:MM:SS where it was agreed", "context": "short quote"}],
+ "decisions": [{"description": "...", "decision_maker": "name or Group", "timestamp": "HH:MM:SS",
+                "context": "short quote", "impact": "low|medium|high"}]}
+Only include action items and decisions that were actually agreed in the meeting."""
+
+ANSWER_SYSTEM_PROMPT = """You answer questions about past meetings using only the transcript excerpts given.
+Each excerpt is tagged with its source number. Cite sources inline like [1]. If the excerpts do not
+contain the answer, say so plainly. Finish with a line 'CONFIDENCE: <0.0-1.0>'."""
+
+
 class TranscriptProcessor:
     """Processes meeting transcripts and extracts structured information."""
-    
-    def __init__(self, config: AWSConfig):
+
+    def __init__(self, config: AWSConfig, claude: Optional[ClaudeClient] = None):
         """Initialize transcript processor."""
         self.config = config
-        self.llm = Bedrock(
-            client=config.bedrock_runtime,
-            model_id="anthropic.claude-3-sonnet-20240229-v1:0",
-            model_kwargs={
-                "max_tokens": 4096,
-                "temperature": 0.1
-            }
-        )
+        self.claude = claude or ClaudeClient(config.region)
         self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1
+            chunk_size=1000,
+            chunk_overlap=150,
+        )
+
+    def chunk_transcript(self, segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Split speaker segments into search chunks, keeping speaker and timestamp."""
+        chunks = []
+        for seg in segments:
+            text = str(seg.get('text', '')).strip()
+            if not text:
+                continue
+            for piece in self.text_splitter.split_text(text):
+                chunks.append({
+                    'text': f"{seg.get('speaker', 'Unknown')}: {piece}",
+                    'speaker': seg.get('speaker', 'Unknown'),
+                    'timestamp': _parse_timestamp(seg.get('timestamp', 0)),
+                })
+        return chunks
+
+    @staticmethod
+    def render_transcript(segments: List[Dict[str, Any]]) -> str:
+        return '\n'.join(f"[{s.get('timestamp', '')}] {s.get('speaker', 'Unknown')}: {s.get('text', '')}"
+                         for s in segments)
+
+    def extract_insights(self, meeting_id: str, segments: List[Dict[str, Any]]
+                         ) -> Tuple[Dict[str, Any], List[ActionItem], List[Decision]]:
+        raw = self.claude.complete(EXTRACTION_SYSTEM_PROMPT,
+                                   f"<transcript>\n{self.render_transcript(segments)}\n</transcript>")
+        data = _extract_json(raw)
+        actions = []
+        for a in data.get('action_items', []):
+            due = None
+            if a.get('due_date'):
+                try:
+                    due = datetime.fromisoformat(str(a['due_date']))
+                except ValueError:
+                    due = None
+            actions.append(ActionItem(
+                action_id=str(uuid.uuid4()), meeting_id=meeting_id,
+                description=str(a.get('description', '')), assignee=str(a.get('assignee') or 'Unassigned'),
+                due_date=due, status='open', timestamp=_parse_timestamp(a.get('timestamp', 0)),
+                context=str(a.get('context', ''))))
+        decisions = [Decision(
+            decision_id=str(uuid.uuid4()), meeting_id=meeting_id,
+            description=str(d.get('description', '')), decision_maker=str(d.get('decision_maker') or 'Group'),
+            timestamp=_parse_timestamp(d.get('timestamp', 0)), context=str(d.get('context', '')),
+            impact=str(d.get('impact', 'medium'))) for d in data.get('decisions', [])]
+        return {'summary': data.get('summary', ''), 'topics': data.get('topics', [])}, actions, decisions
+
+    def answer(self, question: str, documents: List[Document]) -> Dict[str, Any]:
+        excerpts = '\n\n'.join(
+            f"[{i + 1}] ({d.metadata.get('meeting_title', '')}, {d.metadata.get('meeting_date', '')[:10]}, "
+            f"t={d.metadata.get('timestamp', 0)}s)\n{d.page_content}" for i, d in enumerate(documents))
+        raw = self.claude.complete(ANSWER_SYSTEM_PROMPT,
+                                   f"<excerpts>\n{excerpts}\n</excerpts>\n\nQuestion: {question}")
+        confidence = 0.0
+        match = re.search(r'CONFIDENCE:\s*([01](?:\.\d+)?)', raw)
+        if match:
+            confidence = float(match.group(1))
+            raw = raw[:match.start()].rstrip()
+        return {'answer': raw, 'confidence': confidence}
+
+
+class MeetingNavigator:
+    """Ties together ingestion (S3 -> extraction -> DynamoDB/OpenSearch) and question answering."""
+
+    def __init__(self, config: Optional[AWSConfig] = None, search: Optional[OpenSearchManager] = None,
+                 db: Optional[DynamoDBManager] = None, processor: Optional[TranscriptProcessor] = None):
+        self.config = config or AWSConfig()
+        self.search = search or OpenSearchManager(self.config)
+        self.db = db or DynamoDBManager(self.config)
+        self.processor = processor or TranscriptProcessor(self.config)
+
+    def ingest(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        segments = payload.get('transcript') or []
+        if not segments:
+            raise ValueError("transcript must contain at least one segment")
+        meeting_id = payload.get('meeting_id') or str(uuid.uuid4())
+        try:
+            meeting_type = MeetingType(payload.get('meeting_type', 'other'))
+        except ValueError:
+            meeting_type = MeetingType.OTHER
+        date = datetime.fromisoformat(str(payload.get('date', datetime.utcnow().isoformat())).replace('Z', '+00:00'))
+        metadata = MeetingMetadata(
+            meeting_id=meeting_id, title=payload.get('title', 'Untitled meeting'), date=date,
+            duration_minutes=int(payload.get('duration_minutes', 0)),
+            participants=list(payload.get('participants', [])), meeting_type=meeting_type,
+            organizer=payload.get('organizer', ''), tags=list(payload.get('tags', [])))
+
+        if self.config.s3_bucket:
+            self.config.s3_client.put_object(
+                Bucket=self.config.s3_bucket, Key=f"transcripts/{meeting_id}.json",
+                Body=json.dumps(payload).encode(), ServerSideEncryption='AES256')
+        insights, actions, decisions = self.processor.extract_insights(meeting_id, segments)
+        self.db.store_meeting_metadata(metadata)
+        if actions:
+            self.db.store_action_items(actions)
+        if decisions:
+            self.db.store_decisions(decisions)
+        self.search.create_index_if_not_exists()
+        self.search.index_transcript(meeting_id, self.processor.render_transcript(segments), metadata,
+                                     self.processor.chunk_transcript(segments))
+        return {'meeting_id': meeting_id, **insights,
+                'action_items': [asdict(a) | {'due_date': a.due_date.isoformat() if a.due_date else None}
+                                 for a in actions],
+                'decisions': [asdict(d) for d in decisions]}
+
+    def query(self, question: str, max_results: int = 5,
+              filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        docs = self.search.search(question, filters=filters, k=max_results)
+        if not docs:
+            return {'query': question, 'answer': "I couldn't find anything about that in the indexed meetings.",
+                    'sources': [], 'confidence': 0.0}
+        result = self.processor.answer(question, docs)
+        sources = [{'meeting_id': d.metadata.get('meeting_id'), 'meeting_title': d.metadata.get('meeting_title'),
+                    'date': str(d.metadata.get('meeting_date', ''))[:10], 'timestamp': d.metadata.get('timestamp'),
+                    'speaker': d.metadata.get('speaker'), 'excerpt': d.page_content[:200]} for d in docs]
+        return {'query': question, 'answer': result['answer'], 'sources': sources,
+                'confidence': result['confidence']}
+
+
+# ==================== REST API ====================
+class DateRange(BaseModel):
+    start: str
+    end: str
+
+
+class QueryRequest(BaseModel):
+    query: str = Field(..., min_length=3, max_length=2000)
+    max_results: int = Field(5, ge=1, le=20)
+    date_range: Optional[DateRange] = None
+    participants: Optional[List[str]] = None
+    meeting_type: Optional[str] = None
+
+
+app = FastAPI(title="Meeting Context Navigator", version="1.0.0")
+_navigator: Optional[MeetingNavigator] = None
+API_KEY = os.environ.get('API_KEY', '')
+
+
+def get_navigator() -> MeetingNavigator:
+    global _navigator
+    if _navigator is None:
+        _navigator = MeetingNavigator()
+    return _navigator
+
+
+def _check_key(x_api_key: Optional[str]):
+    if API_KEY and x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+@app.get('/health')
+def health():
+    return {'status': 'healthy', 'model': BEDROCK_MODEL_ID}
+
+
+@app.post('/meetings', status_code=201)
+def ingest_meeting(payload: Dict[str, Any], x_api_key: Optional[str] = Header(None)):
+    _check_key(x_api_key)
+    try:
+        return get_navigator().ingest(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post('/query')
+def query_meetings(body: QueryRequest, x_api_key: Optional[str] = Header(None)):
+    _check_key(x_api_key)
+    filters: Dict[str, Any] = {}
+    if body.date_range:
+        filters['date_range'] = body.date_range.model_dump()
+    if body.participants:
+        filters['participants'] = body.participants
+    if body.meeting_type:
+        filters['meeting_type'] = body.meeting_type
+    return get_navigator().query(body.query, body.max_results, filters or None)
+
+
+@app.get('/meetings/{meeting_id}')
+def meeting_details(meeting_id: str, x_api_key: Optional[str] = Header(None)):
+    _check_key(x_api_key)
+    item = get_navigator().db.get_meeting_metadata(meeting_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    return json.loads(json.dumps(item, default=str))
+
+
+@app.get('/action-items')
+def action_items(assignee: str, x_api_key: Optional[str] = Header(None)):
+    _check_key(x_api_key)
+    items = get_navigator().db.query_action_items_by_assignee(assignee)
+    return json.loads(json.dumps(items, default=str))
+
+
+def run_streamlit_ui():
+    """Chat UI: `streamlit run app.py`."""
+    import streamlit as st
+
+    st.set_page_config(page_title="Meeting Context Navigator", page_icon="🗂️")
+    st.title("Meeting Context Navigator")
+    navigator = st.cache_resource(MeetingNavigator)()
+
+    with st.sidebar:
+        st.header("Upload transcript")
+        uploaded = st.file_uploader("Transcript JSON", type=['json'])
+        if uploaded and st.button("Process"):
+            with st.spinner("Extracting action items and decisions..."):
+                result = navigator.ingest(json.load(uploaded))
+            st.success(f"Indexed meeting {result['meeting_id']}")
+            st.json(result)
+
+    if 'history' not in st.session_state:
+        st.session_state.history = []
+    for role, text in st.session_state.history:
+        st.chat_message(role).write(text)
+    question = st.chat_input("Ask about your meetings")
+    if question:
+        st.chat_message('user').write(question)
+        result = navigator.query(question)
+        st.chat_message('assistant').write(result['answer'])
+        with st.expander("Sources"):
+            st.json(result['sources'])
+        st.session_state.history += [('user', question), ('assistant', result['answer'])]
+
+
+def _running_in_streamlit() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx(suppress_warning=True) is not None
+    except Exception:
+        return False
+
+
+if _running_in_streamlit():
+    run_streamlit_ui()
+elif __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host=os.environ.get('HOST', '0.0.0.0'), port=int(os.environ.get('PORT', '8000')))
