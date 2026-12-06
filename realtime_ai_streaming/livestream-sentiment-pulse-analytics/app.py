@@ -26,8 +26,9 @@ from pydantic import BaseModel, Field, validator
 import uvicorn
 import bleach
 
-# Initialize logger
+logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'), format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
 
 # ==================== AWS Configuration and Validation ====================
 class AWSClientManager:
@@ -422,13 +423,354 @@ class InputValidator:
         
         return uuid_str.lower()
     
+
     @classmethod
     def validate_dict(cls, data: Any, field_name: str, required_keys: List[str] = None,
-                     max_keys: int = 100) -> Dict:
-        """
-        Validate dictionary input.
-        
-        Args:
-            data: Input to validate
-            field_name: Field name for error messages
-            required_keys: List of required
+                      max_keys: int = 100) -> Dict:
+        """Validate that data is a dict with the required keys and a bounded size."""
+        if not isinstance(data, dict):
+            raise ValueError(f"{field_name} must be an object")
+        if len(data) > max_keys:
+            raise ValueError(f"{field_name} has too many keys (max {max_keys})")
+        missing = [k for k in (required_keys or []) if k not in data]
+        if missing:
+            raise ValueError(f"{field_name} is missing required keys: {', '.join(missing)}")
+        return data
+
+    @classmethod
+    def sanitize_text(cls, text: str, max_length: int = 5000) -> str:
+        """Normalize free text (comments, transcripts) without rejecting it outright."""
+        if not text:
+            return ""
+        text = unicodedata.normalize("NFKC", str(text))
+        text = "".join(ch for ch in text if ch.isprintable() or ch in "\n\t")
+        return bleach.clean(text, tags=[], strip=True)[:max_length].strip()
+
+
+# ==================== Configuration ====================
+def _load_yaml_config() -> Dict[str, Any]:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
+    try:
+        import yaml
+        with open(path) as fh:
+            return yaml.safe_load(fh) or {}
+    except Exception:  # config.yaml is optional
+        return {}
+
+
+_CONFIG = _load_yaml_config()
+_LLM = _CONFIG.get("llm_config", {})
+
+AWS_REGION = os.getenv("AWS_REGION", _CONFIG.get("aws_region", "us-east-1"))
+BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", _LLM.get("model", "anthropic.claude-sonnet-5-5"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", _LLM.get("max_tokens", 2048)))
+STACK_NAME = os.getenv("STACK_NAME", "livestream-sentiment")
+SENTIMENT_TABLE = os.getenv("DYNAMODB_TABLE_NAME", f"{STACK_NAME}-sentiment-analysis")
+TRANSCRIPTIONS_TABLE = os.getenv("DYNAMODB_TRANSCRIPTIONS_TABLE", f"{STACK_NAME}-transcriptions")
+REKOGNITION_TABLE = os.getenv("DYNAMODB_REKOGNITION_TABLE", f"{STACK_NAME}-rekognition-results")
+KINESIS_DATA_STREAM = os.getenv("KINESIS_DATA_STREAM_NAME", "")
+EVENT_BUS_NAME = os.getenv("EVENTBRIDGE_BUS_NAME", "default")
+API_KEY = os.getenv("API_KEY", "")
+ALERT_THRESHOLD = float(os.getenv("SENTIMENT_ALERT_THRESHOLD", "-0.5"))
+ENABLE_AWS = os.getenv("ENABLE_AWS_PERSISTENCE", "true").lower() == "true"
+
+
+# ==================== Claude on Bedrock ====================
+class SentimentLabel(str, Enum):
+    POSITIVE = "positive"
+    NEUTRAL = "neutral"
+    NEGATIVE = "negative"
+    MIXED = "mixed"
+
+
+SENTIMENT_SYSTEM_PROMPT = (
+    "You analyze audience reactions during live streams. For each numbered message, return "
+    "its sentiment label (positive, neutral, negative or mixed), a score from -1.0 (very "
+    "negative) to 1.0 (very positive), the dominant emotion in one word, and up to three "
+    "short topic keywords. Reply with JSON only, in the form "
+    '{"results": [{"index": 0, "label": "...", "score": 0.0, "emotion": "...", "topics": []}], '
+    '"summary": "one sentence on the overall mood"}.'
+)
+
+
+class ClaudeSentimentAnalyzer:
+    """Scores batches of comments/transcript snippets with Claude via the Bedrock Mantle client."""
+
+    def __init__(self, model_id: str = BEDROCK_MODEL_ID, region: str = AWS_REGION,
+                 max_tokens: int = LLM_MAX_TOKENS, client: Any = None):
+        self.model_id = model_id
+        self.region = region
+        self.max_tokens = max_tokens
+        self._client = client
+
+    @property
+    def client(self):
+        if self._client is None:
+            from anthropic import AnthropicBedrockMantle
+            self._client = AnthropicBedrockMantle(aws_region=self.region)
+        return self._client
+
+    @staticmethod
+    def _extract_json(text: str) -> Dict[str, Any]:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            raise ValueError("Model response did not contain JSON")
+        return json.loads(match.group(0))
+
+    def analyze(self, texts: List[str]) -> Dict[str, Any]:
+        numbered = "\n".join(f"{i}. {t}" for i, t in enumerate(texts))
+        response = self.client.messages.create(
+            model=self.model_id,
+            max_tokens=self.max_tokens,
+            system=SENTIMENT_SYSTEM_PROMPT,
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": f"<messages>\n{numbered}\n</messages>"}],
+        )
+        if response.stop_reason == "refusal":
+            raise RuntimeError("Claude declined to analyze this content")
+        text = "".join(b.text for b in response.content if b.type == "text")
+        parsed = self._extract_json(text)
+        results = []
+        by_index = {r.get("index"): r for r in parsed.get("results", [])}
+        for i, original in enumerate(texts):
+            r = by_index.get(i, {})
+            label = str(r.get("label", "neutral")).lower()
+            if label not in SentimentLabel._value2member_map_:
+                label = SentimentLabel.NEUTRAL.value
+            score = max(-1.0, min(1.0, float(r.get("score", 0.0))))
+            results.append({
+                "text": original,
+                "label": label,
+                "score": score,
+                "emotion": str(r.get("emotion", "neutral")),
+                "topics": [str(t) for t in r.get("topics", [])][:3],
+            })
+        return {"results": results, "summary": parsed.get("summary", "")}
+
+
+# ==================== Rekognition helpers ====================
+REKOGNITION_EMOTION_SCORES = {
+    "HAPPY": 1.0, "CALM": 0.3, "SURPRISED": 0.2, "CONFUSED": -0.3,
+    "SAD": -0.7, "ANGRY": -0.9, "DISGUSTED": -0.9, "FEAR": -0.6,
+}
+
+
+def score_face_emotions(face_details: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Turn Rekognition DetectFaces output into an aggregate visual sentiment score."""
+    if not face_details:
+        return {"faces": 0, "score": 0.0, "dominant_emotion": None}
+    totals: Dict[str, float] = {}
+    face_scores = []
+    for face in face_details:
+        emotions = face.get("Emotions", [])
+        if not emotions:
+            continue
+        weight_sum = sum(e["Confidence"] for e in emotions) or 1.0
+        face_scores.append(sum(REKOGNITION_EMOTION_SCORES.get(e["Type"], 0.0) * e["Confidence"]
+                               for e in emotions) / weight_sum)
+        for e in emotions:
+            totals[e["Type"]] = totals.get(e["Type"], 0.0) + e["Confidence"]
+    score = sum(face_scores) / len(face_scores) if face_scores else 0.0
+    dominant = max(totals, key=totals.get) if totals else None
+    return {"faces": len(face_details), "score": round(score, 4), "dominant_emotion": dominant}
+
+
+# ==================== In-memory stream state ====================
+class StreamState:
+    """Rolling window of sentiment for one live stream."""
+
+    def __init__(self, stream_id: str, window: int = 500):
+        self.stream_id = stream_id
+        self.window = window
+        self.samples: List[Dict[str, Any]] = []
+        self.created_at = datetime.utcnow()
+
+    def add(self, sample: Dict[str, Any]):
+        self.samples.append(sample)
+        if len(self.samples) > self.window:
+            self.samples = self.samples[-self.window:]
+
+    def summary(self, last_seconds: int = 300) -> Dict[str, Any]:
+        cutoff = datetime.utcnow() - timedelta(seconds=last_seconds)
+        recent = [s for s in self.samples if s["timestamp"] >= cutoff.isoformat()]
+        counts = {label.value: 0 for label in SentimentLabel}
+        for s in recent:
+            counts[s["label"]] = counts.get(s["label"], 0) + 1
+        topics: Dict[str, int] = {}
+        for s in recent:
+            for t in s.get("topics", []):
+                topics[t.lower()] = topics.get(t.lower(), 0) + 1
+        avg = sum(s["score"] for s in recent) / len(recent) if recent else 0.0
+        return {
+            "stream_id": self.stream_id,
+            "window_seconds": last_seconds,
+            "sample_count": len(recent),
+            "average_score": round(avg, 4),
+            "label_counts": counts,
+            "top_topics": sorted(topics, key=topics.get, reverse=True)[:5],
+        }
+
+
+class SentimentService:
+    def __init__(self, analyzer: Optional[ClaudeSentimentAnalyzer] = None):
+        self.analyzer = analyzer or ClaudeSentimentAnalyzer()
+        self.streams: Dict[str, StreamState] = {}
+        self.subscribers: Dict[str, Set[WebSocket]] = {}
+
+    def stream(self, stream_id: str) -> StreamState:
+        if stream_id not in self.streams:
+            self.streams[stream_id] = StreamState(stream_id)
+        return self.streams[stream_id]
+
+    async def ingest(self, stream_id: str, source: str, texts: List[str]) -> Dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        analysis = await loop.run_in_executor(None, self.analyzer.analyze, texts)
+        now = datetime.utcnow().isoformat()
+        state = self.stream(stream_id)
+        for r in analysis["results"]:
+            r.update({"id": str(uuid4()), "source": source, "timestamp": now})
+            state.add(r)
+        summary = state.summary()
+        alert = None
+        if summary["sample_count"] >= 5 and summary["average_score"] <= ALERT_THRESHOLD:
+            alert = {"stream_id": stream_id, "type": "negative_sentiment_spike",
+                     "average_score": summary["average_score"], "timestamp": now}
+        if ENABLE_AWS:
+            await loop.run_in_executor(None, self._persist, stream_id, analysis["results"], alert)
+        payload = {"type": "sentiment_update", "summary": summary,
+                   "llm_summary": analysis["summary"], "alert": alert}
+        await self.broadcast(stream_id, payload)
+        return {"results": analysis["results"], "summary": summary,
+                "llm_summary": analysis["summary"], "alert": alert}
+
+    def _persist(self, stream_id: str, results: List[Dict[str, Any]], alert: Optional[Dict[str, Any]]):
+        from decimal import Decimal
+        try:
+            table = boto3.resource("dynamodb", region_name=AWS_REGION,
+                                   config=AWSClientManager.BOTO3_CONFIG).Table(SENTIMENT_TABLE)
+            with table.batch_writer() as batch:
+                for r in results:
+                    batch.put_item(Item={
+                        "streamId": stream_id,
+                        "timestamp": f"{r['timestamp']}#{r['id']}",
+                        "sentimentScore": Decimal(str(r["score"])),
+                        "label": r["label"], "emotion": r["emotion"],
+                        "source": r["source"], "text": r["text"][:1000],
+                    })
+            if KINESIS_DATA_STREAM:
+                AWSClientManager.get_client("kinesis", AWS_REGION).put_records(
+                    StreamName=KINESIS_DATA_STREAM,
+                    Records=[{"Data": json.dumps(r).encode(), "PartitionKey": stream_id} for r in results],
+                )
+            if alert:
+                AWSClientManager.get_client("events", AWS_REGION).put_events(Entries=[{
+                    "Source": "livestream.sentiment", "DetailType": "SentimentAlert",
+                    "Detail": json.dumps(alert), "EventBusName": EVENT_BUS_NAME,
+                }])
+        except (ClientError, BotoCoreError) as e:
+            logger.error(f"Failed to persist sentiment results: {e}")
+
+    async def broadcast(self, stream_id: str, payload: Dict[str, Any]):
+        dead = set()
+        for ws in self.subscribers.get(stream_id, set()):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.add(ws)
+        self.subscribers.get(stream_id, set()).difference_update(dead)
+
+
+# ==================== API ====================
+class TextIngestRequest(BaseModel):
+    source: str = Field("chat", max_length=50, description="chat, twitter, transcript, ...")
+    messages: List[str] = Field(..., min_length=1, max_length=50)
+
+
+class FrameAnalysisRequest(BaseModel):
+    image_base64: str = Field(..., description="JPEG/PNG frame, base64-encoded")
+
+
+api_key_header = APIKeyHeader(name="x-api-key", auto_error=False)
+
+
+def require_api_key(key: Optional[str] = Security(api_key_header)):
+    if API_KEY and key != API_KEY:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+
+
+def _validate_stream_id(stream_id: str) -> str:
+    try:
+        return InputValidator.validate_string(stream_id, "stream_id", max_length=64,
+                                              pattern=InputValidator.ALPHANUMERIC_PATTERN)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+service = SentimentService()
+
+app = FastAPI(title="LiveStream Sentiment Pulse Analytics", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("ALLOWED_ORIGINS", "*").split(","),
+                   allow_methods=["*"], allow_headers=["*"])
+
+
+@app.get("/health")
+async def health():
+    return {"status": "healthy", "model": BEDROCK_MODEL_ID, "streams": len(service.streams)}
+
+
+@app.post("/streams/{stream_id}/messages", dependencies=[Depends(require_api_key)])
+async def ingest_messages(stream_id: str, body: TextIngestRequest):
+    stream_id = _validate_stream_id(stream_id)
+    texts = [t for t in (InputValidator.sanitize_text(m) for m in body.messages) if t]
+    if not texts:
+        raise HTTPException(status_code=400, detail="No usable message text")
+    try:
+        return await service.ingest(stream_id, InputValidator.sanitize_text(body.source, 50), texts)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(status_code=502, detail=f"Sentiment analysis failed: {e}")
+
+
+@app.post("/streams/{stream_id}/frames", dependencies=[Depends(require_api_key)])
+async def analyze_frame(stream_id: str, body: FrameAnalysisRequest):
+    stream_id = _validate_stream_id(stream_id)
+    try:
+        image = base64.b64decode(body.image_base64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="image_base64 is not valid base64")
+    rekognition = AWSClientManager.get_client("rekognition", AWS_REGION)
+    resp = await AWSClientManager.execute_with_backoff(
+        rekognition.detect_faces, Image={"Bytes": image}, Attributes=["ALL"])
+    result = score_face_emotions(resp.get("FaceDetails", []))
+    result.update({"stream_id": stream_id, "timestamp": datetime.utcnow().isoformat()})
+    await service.broadcast(stream_id, {"type": "visual_update", "visual": result})
+    return result
+
+
+@app.get("/streams/{stream_id}/summary", dependencies=[Depends(require_api_key)])
+async def stream_summary(stream_id: str, window_seconds: int = 300):
+    stream_id = _validate_stream_id(stream_id)
+    if stream_id not in service.streams:
+        raise HTTPException(status_code=404, detail="Unknown stream")
+    return service.streams[stream_id].summary(
+        InputValidator.validate_integer(window_seconds, "window_seconds", 10, 86400))
+
+
+@app.websocket("/ws/streams/{stream_id}")
+async def stream_socket(websocket: WebSocket, stream_id: str):
+    if not InputValidator.ALPHANUMERIC_PATTERN.match(stream_id):
+        await websocket.close(code=1008)
+        return
+    if API_KEY and websocket.headers.get("x-api-key") != API_KEY:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    service.subscribers.setdefault(stream_id, set()).add(websocket)
+    try:
+        while True:
+            await websocket.receive_text()  # keep-alive; clients only listen
+    except WebSocketDisconnect:
+        service.subscribers.get(stream_id, set()).discard(websocket)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8000")))

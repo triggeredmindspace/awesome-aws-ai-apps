@@ -12,4 +12,3 @@ aws_services:
 llm_config:
   max_tokens: 2048
   model: anthropic.claude-sonnet-5-5
-  temperature: 0.7
