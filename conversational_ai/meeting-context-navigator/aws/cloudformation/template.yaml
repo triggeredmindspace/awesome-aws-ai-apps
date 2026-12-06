@@ -26,7 +26,7 @@ Parameters:
 
   BedrockModelId:
     Type: String
-    Default: anthropic.claude-v2
+    Default: anthropic.claude-sonnet-5-5
     Description: Bedrock model ID for AI processing
 
   RetentionDays:

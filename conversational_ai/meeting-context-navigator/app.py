@@ -1,4 +1,3 @@
-```python
 import os
 import json
 import logging
@@ -423,7 +422,7 @@ class TranscriptProcessor:
         self.config = config
         self.llm = Bedrock(
             client=config.bedrock_runtime,
-            model_id="anthropic.claude-3-sonnet-20240229-v1:0",
+            model_id="anthropic.claude-sonnet-5-5",
             model_kwargs={
                 "max_tokens": 4096,
                 "temperature": 0.1
