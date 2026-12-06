@@ -20,4 +20,4 @@ python knowledge_base_rag.py api   # POST /query, /query/stream, GET /sources, /
 ```
 
 ## Status / TODO
-MVP application code is in place. Not done yet: new CloudFormation (the old `aws/` stack is still the v1 AOSS stack), tests, `docs/ARCHITECTURE.md`, and repo-wide modernization of the other apps.
+Deploy: `./aws/deploy.sh` (S3 Vectors KB, guardrail, DynamoDB, Cognito, app role) then `python -m pytest`. Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
