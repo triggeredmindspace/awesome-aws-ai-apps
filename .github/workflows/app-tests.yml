@@ -1,0 +1,41 @@
+name: App tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - realtime_ai_streaming/livestream-sentiment-pulse-analytics
+          - serverless_ai_apps/smart-invoice-intelligence-platform
+          - conversational_ai/meeting-context-navigator
+          - sagemaker_ml_apps/smart-inventory-demand-forecaster
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: testing
+      AWS_SECRET_ACCESS_KEY: testing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ${{ matrix.app }}/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest httpx
+      - name: Compile
+        run: python -m py_compile app.py
+      - name: Test
+        run: python -m pytest -q tests

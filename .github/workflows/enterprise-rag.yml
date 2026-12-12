@@ -1,0 +1,15 @@
+name: enterprise-rag
+on:
+  push: {paths: ["rag_on_aws/enterprise-knowledge-base-rag/**"]}
+  pull_request: {paths: ["rag_on_aws/enterprise-knowledge-base-rag/**"]}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: rag_on_aws/enterprise-knowledge-base-rag}}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements-dev.txt cfn-lint
+      - run: python -m pytest -q
+      - run: cfn-lint aws/cloudformation/template.yaml
