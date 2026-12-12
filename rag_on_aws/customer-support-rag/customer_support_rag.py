@@ -1,4 +1,3 @@
-```python
 import os
 import json
 import uuid
@@ -544,4 +543,3 @@ def health():
 # ── Entry point ──────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     uvicorn.run("customer_support_rag:app", host="0.0.0.0", port=8000, reload=False)
-```
