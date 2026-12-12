@@ -1,0 +1,22 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudFormation template for AWS Bedrock Content Moderator
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    Description: Environment name
+
+Resources:
+  # TODO: Define AWS resources for: opensearch, api_gateway, ecs, sagemaker
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws-bedrock-content-moderator'
+      RetentionInDays: 7
+
+Outputs:
+  LogGroupName:
+    Description: CloudWatch Log Group
+    Value: !Ref AppLogGroup

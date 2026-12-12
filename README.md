@@ -20,14 +20,9 @@ A curated collection of production-ready AI applications built on AWS. Each app 
 Retrieval-Augmented Generation — give LLMs access to your own documents.
 
 ### [Enterprise Knowledge Base RAG](./rag_on_aws/enterprise-knowledge-base-rag/)
-Query internal documents in plain English. Employees get accurate, cited answers from HR policies, legal docs, runbooks, and support wikis.
+**v2 (Dec 2026):** permission-aware RAG over a Bedrock knowledge base **plus your SaaS tools via MCP** (Jira, Confluence, ServiceNow ... through AgentCore Gateway), native citations from Claude Opus 5.5, guardrails with grounding checks, agentic retrieval, and the RAG exposed as an MCP server. See its [architecture doc](./rag_on_aws/enterprise-knowledge-base-rag/docs/ARCHITECTURE.md).
 
-**Services:** Bedrock (Claude + Titan Embeddings), OpenSearch Serverless, S3, DynamoDB, Textract, Comprehend, SNS
-
-### [Multi-Tenant Customer Support RAG](./rag_on_aws/customer-support-rag/)
-Per-tenant isolated vector indices, multi-turn conversation memory, and automatic escalation to human agents after repeated low-confidence responses.
-
-**Services:** Bedrock (Claude + Titan Embeddings), OpenSearch Serverless, S3, DynamoDB, Textract, SQS FIFO
+**Services:** Bedrock (Claude, Knowledge Bases on S3 Vectors, Guardrails, Rerank), AgentCore Identity/Gateway, S3, DynamoDB, Cognito
 
 ---
 
