@@ -1,0 +1,23 @@
+# Federated SaaS sources over MCP. Copy to mcp_sources.yaml.
+# auth.type: user_jwt | agentcore_identity (per-user, SaaS enforces ACLs) | bearer_env | sigv4 | none
+# Shared identities (bearer_env/sigv4/none) MUST declare allowed_groups or public: true.
+sources:
+  - name: jira
+    label: Jira
+    description: Engineering tickets, incidents and project status.
+    url: https://gateway-id.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp   # AgentCore Gateway
+    search: {tool: "jira___search_issues", query_argument: query, max_results: 5}
+    auth: {type: user_jwt}          # gateway trusts the same IdP; it does the per-user OAuth exchange
+  - name: confluence
+    label: Confluence
+    description: Team wiki pages and design docs.
+    url: https://mcp.atlassian.example/v1/mcp
+    search: {tool: search, query_argument: cql_text}
+    auth: {type: agentcore_identity, credential_provider: atlassian-oauth, scopes: [read:confluence-content.all], oauth2_flow: USER_FEDERATION}
+  - name: servicenow
+    label: ServiceNow
+    description: IT knowledge articles.
+    url: https://servicenow-mcp.internal.example/mcp
+    search: {tool: search_knowledge, results_path: result}
+    auth: {type: bearer_env, token_env: SERVICENOW_MCP_TOKEN}
+    allowed_groups: [it-staff]

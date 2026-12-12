@@ -1,47 +1,71 @@
-# Enterprise Knowledge Base RAG — configuration
-# Override any value with an environment variable of the same name (upper-cased).
+# Enterprise Knowledge RAG - configuration.
+#
+# Every key can be overridden by an environment variable of the same name, upper-cased
+# (kb_id -> KB_ID). Sections are only for readability. Full list and defaults: rag/config.py.
+# deploy.sh writes the stack outputs (KB_ID, buckets, table, Cognito) to .env.
 
-aws:
-  region: us-east-1
+runtime:
+  environment: dev                 # dev | production (production refuses unsafe settings)
+  aws_region: us-east-1
+  log_level: INFO
+  cors_allow_origins: []           # e.g. ["https://kb.example.com"]; empty = no CORS
 
-s3:
-  bucket: enterprise-kb-documents
-  document_prefix: documents/
+identity:
+  auth_mode: oidc                  # oidc | disabled (local development only)
+  oidc_issuer: ""                  # e.g. https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXX
+  oidc_audience: ""                # verify `aud` (Entra ID, Okta, Auth0); leave empty for Cognito
+  oidc_client_id: ""               # Cognito: verify `client_id` on access tokens
+  oidc_groups_claim: cognito:groups   # Entra ID: groups / roles; Okta: groups
 
-opensearch:
-  endpoint: ""           # set via OPENSEARCH_ENDPOINT env var
-  index: enterprise-knowledge-base
-  knn_dimension: 1536    # Titan Embeddings v2 output dimension
+knowledge_base:
+  kb_id: ""
+  kb_type: vector                  # vector (S3 Vectors, OpenSearch, Aurora ...) | managed
+  kb_data_source_id: ""
+  documents_bucket: ""
+  documents_prefix: documents/
+  kb_search_type: HYBRID           # vector KBs: HYBRID | SEMANTIC
+  kb_number_of_results: 20
+  rerank_model_arn: ""             # e.g. arn:aws:bedrock:us-east-1::foundation-model/amazon.rerank-v1:0
 
-bedrock:
-  generation_model_id: anthropic.claude-sonnet-4-6
-  embedding_model_id: amazon.titan-embed-text-v2:0
-  max_tokens: 2048
+access_control:
+  acl_mode: metadata_filter        # metadata_filter | native (managed KB) | both | none (dev only)
+  acl_groups_attribute: allowed_groups
+  acl_users_attribute: allowed_users
+  public_group: everyone
+  ingest_groups: [kb-admins]
 
-dynamodb:
-  table: kb-query-history
-  query_ttl_days: 90
-
-sns:
-  topic_arn: ""          # set via SNS_TOPIC_ARN env var
-
-chunking:
-  chunk_size: 1000       # characters per chunk
-  chunk_overlap: 200     # overlap between adjacent chunks
+claude:
+  claude_model_id: anthropic.claude-opus-5-5
+  claude_fallback_model_id: anthropic.claude-opus-4-8   # retried if the primary model declines; "" disables
+  claude_effort: medium            # low | medium | high | xhigh | max
+  agentic_effort: high
+  claude_max_tokens: 16000
+  query_rewrite: true
 
 retrieval:
-  top_k: 5               # number of chunks to retrieve per query
-  similarity_threshold: 0.7  # minimum relevance score (0–1)
+  max_context_passages: 8
+  max_passage_chars: 6000
+  rrf_k: 60
+  source_timeout_seconds: 8
+  agentic_max_steps: 4
 
-supported_formats:
-  - application/pdf
-  - text/plain
-  - text/markdown
+guardrails:
+  guardrail_id: ""
+  guardrail_version: "1"
+  guardrail_grounding: true
 
-categories:
-  - policy
-  - technical
-  - legal
-  - hr
-  - finance
-  - general
+conversations:
+  conversation_store: dynamodb     # dynamodb | memory
+  conversation_table: ""
+  conversation_ttl_days: 30
+  history_turns: 6
+
+mcp:
+  mcp_sources_file: mcp_sources.yaml      # copy mcp_sources.example.yaml to start
+  agentcore_workload_name: ""             # AgentCore Identity workload (per-user SaaS tokens)
+  oauth_return_url: ""                    # where users land after connecting a SaaS tool
+
+mcp_server:
+  mcp_server_host: 127.0.0.1
+  mcp_server_port: 8001
+  mcp_server_resource_url: ""             # public https URL of /mcp when deployed

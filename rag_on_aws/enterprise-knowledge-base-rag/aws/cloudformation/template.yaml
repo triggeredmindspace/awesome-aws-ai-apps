@@ -1,284 +1,251 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: >
-  Enterprise Knowledge Base RAG — provisions S3, DynamoDB, OpenSearch Serverless,
-  SNS, and the IAM role required by the application.
+Description: Enterprise Knowledge RAG v2 - Bedrock knowledge base on S3 Vectors, guardrail, conversations, Cognito, app role.
 
 Parameters:
   ProjectName:
     Type: String
-    Default: enterprise-kb-rag
-    Description: Prefix applied to all resource names.
-
-  OpenSearchCollectionName:
-    Type: String
-    Default: enterprise-knowledge-base
-    Description: Name of the OpenSearch Serverless collection.
-
-  BedrockGenerationModelId:
-    Type: String
-    Default: anthropic.claude-sonnet-4-6
-
-  BedrockEmbeddingModelId:
+    Default: enterprise-rag
+    AllowedPattern: "^[a-z][a-z0-9-]{2,30}$"
+  EmbeddingModelId:
     Type: String
     Default: amazon.titan-embed-text-v2:0
+  EmbeddingDimensions:
+    Type: Number
+    Default: 1024
+  CreateCognito:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+
+Conditions:
+  WithCognito: !Equals [!Ref CreateCognito, "true"]
 
 Resources:
-
-  # ── S3 ─────────────────────────────────────────────────────────────────────
-  DocumentBucket:
+  DocumentsBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: !Sub "${ProjectName}-documents-${AWS::AccountId}"
-      VersioningConfiguration:
-        Status: Enabled
       BucketEncryption:
         ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault:
-              SSEAlgorithm: AES256
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
-      LifecycleConfiguration:
-        Rules:
-          - Id: TransitionToIA
-            Status: Enabled
-            Transitions:
-              - TransitionInDays: 90
-                StorageClass: STANDARD_IA
+      VersioningConfiguration: {Status: Enabled}
 
-  # ── DynamoDB ────────────────────────────────────────────────────────────────
-  QueryHistoryTable:
+  DocumentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DocumentsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt DocumentsBucket.Arn, !Sub "${DocumentsBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    Properties:
+      VectorBucketName: !Sub "${ProjectName}-vectors-${AWS::AccountId}"
+
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    Properties:
+      VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+      IndexName: !Sub "${ProjectName}-index"
+      DataType: float32
+      Dimension: !Ref EmbeddingDimensions
+      DistanceMetric: cosine
+      MetadataConfiguration:
+        NonFilterableMetadataKeys: [AMAZON_BEDROCK_TEXT, AMAZON_BEDROCK_METADATA]
+
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+      Policies:
+        - PolicyName: kb
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
+              - Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource: [!GetAtt DocumentsBucket.Arn, !Sub "${DocumentsBucket.Arn}/*"]
+              - Effect: Allow
+                Action: ["s3vectors:*"]
+                Resource: [!GetAtt VectorBucket.VectorBucketArn, !GetAtt VectorIndex.IndexArn]
+
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: !Sub "${ProjectName}-kb"
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          IndexArn: !GetAtt VectorIndex.IndexArn
+
+  DataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !Ref KnowledgeBase
+      Name: !Sub "${ProjectName}-documents"
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !GetAtt DocumentsBucket.Arn
+          InclusionPrefixes: [documents/]
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: HIERARCHICAL
+          HierarchicalChunkingConfiguration:
+            LevelConfigurations: [{MaxTokens: 1500}, {MaxTokens: 300}]
+            OverlapTokens: 60
+
+  Guardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub "${ProjectName}-guardrail"
+      BlockedInputMessaging: Sorry, I can't help with that request.
+      BlockedOutputsMessaging: Sorry, I can't share that answer.
+      ContentPolicyConfig:
+        FiltersConfig:
+          - {Type: PROMPT_ATTACK, InputStrength: HIGH, OutputStrength: NONE}
+          - {Type: HATE, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: VIOLENCE, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: SEXUAL, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: INSULTS, InputStrength: MEDIUM, OutputStrength: MEDIUM}
+          - {Type: MISCONDUCT, InputStrength: MEDIUM, OutputStrength: MEDIUM}
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - {Type: US_SOCIAL_SECURITY_NUMBER, Action: ANONYMIZE}
+          - {Type: CREDIT_DEBIT_CARD_NUMBER, Action: ANONYMIZE}
+          - {Type: AWS_SECRET_KEY, Action: BLOCK}
+          - {Type: PASSWORD, Action: BLOCK}
+      ContextualGroundingPolicyConfig:
+        FiltersConfig:
+          - {Type: GROUNDING, Threshold: 0.7}
+          - {Type: RELEVANCE, Threshold: 0.5}
+
+  GuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !Ref Guardrail
+
+  ConversationsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Sub "${ProjectName}-query-history"
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - AttributeName: query_id
-          AttributeType: S
-        - AttributeName: conversation_id
-          AttributeType: S
+        - {AttributeName: conversation_id, AttributeType: S}
+        - {AttributeName: turn, AttributeType: N}
       KeySchema:
-        - AttributeName: query_id
-          KeyType: HASH
-      GlobalSecondaryIndexes:
-        - IndexName: conversation_id-index
-          KeySchema:
-            - AttributeName: conversation_id
-              KeyType: HASH
-          Projection:
-            ProjectionType: ALL
-      TimeToLiveSpecification:
-        AttributeName: ttl
-        Enabled: true
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
+        - {AttributeName: conversation_id, KeyType: HASH}
+        - {AttributeName: turn, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
 
-  # ── SNS ─────────────────────────────────────────────────────────────────────
-  IngestionNotificationTopic:
-    Type: AWS::SNS::Topic
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Condition: WithCognito
     Properties:
-      TopicName: !Sub "${ProjectName}-ingestion-notifications"
-      KmsMasterKeyId: alias/aws/sns
+      UserPoolName: !Sub "${ProjectName}-users"
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      UsernameAttributes: [email]
 
-  # ── OpenSearch Serverless ───────────────────────────────────────────────────
-  OpenSearchCollection:
-    Type: AWS::OpenSearchServerless::Collection
-    DependsOn:
-      - OpenSearchEncryptionPolicy
-      - OpenSearchNetworkPolicy
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: WithCognito
     Properties:
-      Name: !Ref OpenSearchCollectionName
-      Type: VECTORSEARCH
-      Description: Vector store for the Enterprise Knowledge Base RAG system.
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
 
-  OpenSearchEncryptionPolicy:
-    Type: AWS::OpenSearchServerless::SecurityPolicy
-    Properties:
-      Name: !Sub "${ProjectName}-encryption"
-      Type: encryption
-      Policy: !Sub |
-        {
-          "Rules": [
-            {
-              "ResourceType": "collection",
-              "Resource": ["collection/${OpenSearchCollectionName}"]
-            }
-          ],
-          "AWSOwnedKey": true
-        }
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Condition: WithCognito
+    Properties: {UserPoolId: !Ref UserPool, GroupName: kb-admins}
 
-  OpenSearchNetworkPolicy:
-    Type: AWS::OpenSearchServerless::SecurityPolicy
-    Properties:
-      Name: !Sub "${ProjectName}-network"
-      Type: network
-      Policy: !Sub |
-        [
-          {
-            "Rules": [
-              {
-                "ResourceType": "collection",
-                "Resource": ["collection/${OpenSearchCollectionName}"]
-              },
-              {
-                "ResourceType": "dashboard",
-                "Resource": ["collection/${OpenSearchCollectionName}"]
-              }
-            ],
-            "AllowFromPublic": false,
-            "SourceVPCEs": []
-          }
-        ]
-
-  OpenSearchDataAccessPolicy:
-    Type: AWS::OpenSearchServerless::AccessPolicy
-    Properties:
-      Name: !Sub "${ProjectName}-data-access"
-      Type: data
-      Policy: !Sub |
-        [
-          {
-            "Rules": [
-              {
-                "ResourceType": "index",
-                "Resource": ["index/${OpenSearchCollectionName}/*"],
-                "Permission": [
-                  "aoss:CreateIndex",
-                  "aoss:DeleteIndex",
-                  "aoss:UpdateIndex",
-                  "aoss:DescribeIndex",
-                  "aoss:ReadDocument",
-                  "aoss:WriteDocument"
-                ]
-              },
-              {
-                "ResourceType": "collection",
-                "Resource": ["collection/${OpenSearchCollectionName}"],
-                "Permission": ["aoss:CreateCollectionItems"]
-              }
-            ],
-            "Principal": ["${AppRole.Arn}"]
-          }
-        ]
-
-  # ── IAM Role ─────────────────────────────────────────────────────────────────
   AppRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${ProjectName}-app-role"
       AssumeRolePolicyDocument:
-        Version: "2012-10-17"
         Statement:
           - Effect: Allow
-            Principal:
-              Service:
-                - ec2.amazonaws.com
-                - lambda.amazonaws.com
+            Principal: {Service: [ecs-tasks.amazonaws.com, lambda.amazonaws.com, bedrock-agentcore.amazonaws.com]}
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: KBAppPolicy
+        - PolicyName: app
           PolicyDocument:
-            Version: "2012-10-17"
             Statement:
-              - Sid: S3Access
+              - Sid: Claude
                 Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
-                  - s3:DeleteObject
-                  - s3:ListBucket
-                  - s3:HeadObject
-                Resource:
-                  - !GetAtt DocumentBucket.Arn
-                  - !Sub "${DocumentBucket.Arn}/*"
-
-              - Sid: BedrockAccess
-                Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                  - bedrock:InvokeModelWithResponseStream
-                  - bedrock:ListFoundationModels
+                Action: [bedrock-mantle:CreateInference, bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
                 Resource: "*"
-
-              - Sid: DynamoDBAccess
+              - Sid: KnowledgeBase
                 Effect: Allow
                 Action:
-                  - dynamodb:PutItem
-                  - dynamodb:GetItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:DeleteItem
-                  - dynamodb:Query
-                  - dynamodb:Scan
-                Resource:
-                  - !GetAtt QueryHistoryTable.Arn
-                  - !Sub "${QueryHistoryTable.Arn}/index/*"
-
-              - Sid: OpenSearchAccess
+                  - bedrock:Retrieve
+                  - bedrock:IngestKnowledgeBaseDocuments
+                  - bedrock:GetKnowledgeBaseDocuments
+                  - bedrock:ListKnowledgeBaseDocuments
+                  - bedrock:DeleteKnowledgeBaseDocuments
+                Resource: !GetAtt KnowledgeBase.KnowledgeBaseArn
+              - Sid: Rerank
                 Effect: Allow
-                Action:
-                  - aoss:APIAccessAll
-                Resource: !Sub "arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*"
-
-              - Sid: TextractAccess
-                Effect: Allow
-                Action:
-                  - textract:StartDocumentTextDetection
-                  - textract:GetDocumentTextDetection
+                Action: bedrock:Rerank
                 Resource: "*"
-
-              - Sid: ComprehendAccess
+              - Sid: Guardrail
                 Effect: Allow
-                Action:
-                  - comprehend:DetectEntities
-                  - comprehend:DetectKeyPhrases
+                Action: bedrock:ApplyGuardrail
+                Resource: !Ref Guardrail
+              - Sid: Documents
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:DeleteObject, s3:ListBucket]
+                Resource: [!GetAtt DocumentsBucket.Arn, !Sub "${DocumentsBucket.Arn}/*"]
+              - Sid: Conversations
+                Effect: Allow
+                Action: [dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !GetAtt ConversationsTable.Arn
+              - Sid: AgentCoreIdentity
+                Effect: Allow
+                Action: [bedrock-agentcore:GetWorkloadAccessTokenForJWT, bedrock-agentcore:GetResourceOauth2Token]
                 Resource: "*"
-
-              - Sid: SNSPublish
+              - Sid: AgentCoreIdentitySecrets
                 Effect: Allow
-                Action:
-                  - sns:Publish
-                Resource: !Ref IngestionNotificationTopic
-
-              - Sid: CloudWatchMetrics
-                Effect: Allow
-                Action:
-                  - cloudwatch:PutMetricData
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource: "*"
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!*"
 
 Outputs:
-  DocumentBucketName:
-    Description: S3 bucket for document storage
-    Value: !Ref DocumentBucket
-    Export:
-      Name: !Sub "${ProjectName}-document-bucket"
-
-  QueryHistoryTableName:
-    Description: DynamoDB table for query history
-    Value: !Ref QueryHistoryTable
-    Export:
-      Name: !Sub "${ProjectName}-query-table"
-
-  OpenSearchCollectionEndpoint:
-    Description: OpenSearch Serverless collection endpoint
-    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
-    Export:
-      Name: !Sub "${ProjectName}-opensearch-endpoint"
-
-  SNSTopicArn:
-    Description: SNS topic for ingestion notifications
-    Value: !Ref IngestionNotificationTopic
-    Export:
-      Name: !Sub "${ProjectName}-sns-topic"
-
-  AppRoleArn:
-    Description: IAM role ARN for the application
-    Value: !GetAtt AppRole.Arn
-    Export:
-      Name: !Sub "${ProjectName}-app-role-arn"
+  KbId: {Value: !Ref KnowledgeBase}
+  KbDataSourceId: {Value: !GetAtt DataSource.DataSourceId}
+  DocumentsBucket: {Value: !Ref DocumentsBucket}
+  GuardrailId: {Value: !GetAtt Guardrail.GuardrailId}
+  GuardrailVersion: {Value: !GetAtt GuardrailVersion.Version}
+  ConversationTable: {Value: !Ref ConversationsTable}
+  AppRoleArn: {Value: !GetAtt AppRole.Arn}
+  OidcIssuer:
+    Condition: WithCognito
+    Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+  OidcClientId:
+    Condition: WithCognito
+    Value: !Ref UserPoolClient
