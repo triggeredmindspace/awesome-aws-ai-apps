@@ -1,4 +1,3 @@
-```python
 import os
 import json
 import logging
@@ -247,4 +246,27 @@ def _process_s3_object(bucket: str, key: str) -> None:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
         body = obj["Body"].read().decode("utf-8")
         for line in body.splitlines():
-            _handle_log
+            if line.strip():
+                _handle_log_message(line, source=f"s3://{bucket}/{key}")
+    except (BotoCoreError, ClientError) as exc:
+        logger.error("Failed to read s3://%s/%s: %s", bucket, key, exc)
+
+
+def _notify_incident(incident: Dict[str, Any]) -> None:
+    """Post the incident to the configured Slack and/or Teams webhooks."""
+    text = (
+        f"*[{str(incident.get('severity', 'medium')).upper()}] {incident.get('title')}*\n"
+        f"{incident.get('description')}\n"
+        f"*Remediation:* {incident.get('remediation')}\n"
+        f"Source: {incident.get('source')} | Incident ID: {incident.get('id')}"
+    )
+    if SLACK_WEBHOOK_URL:
+        _send_webhook(SLACK_WEBHOOK_URL, {"text": text})
+    if TEAMS_WEBHOOK_URL:
+        _send_webhook(TEAMS_WEBHOOK_URL, {"text": text})
+
+
+def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    """Lambda entry point for CloudWatch Logs subscriptions and S3 object events."""
+    process_log_event(event)
+    return {"statusCode": 200, "body": json.dumps({"status": "processed"})}
