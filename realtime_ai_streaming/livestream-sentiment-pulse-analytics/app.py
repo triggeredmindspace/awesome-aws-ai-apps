@@ -8,10 +8,10 @@ import time
 import unicodedata
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 import hashlib
 
@@ -28,6 +28,85 @@ import bleach
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'), format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+
+# ==================== Rate Limiter ====================
+class RateLimiter:
+    """
+    Sliding window rate limiter with per-key tracking.
+    Thread-safe for async usage with asyncio locks.
+    """
+    
+    def __init__(self, max_requests: int, window_seconds: int):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._requests: Dict[str, List[float]] = defaultdict(list)
+        self._locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._cleanup_interval = 60  # seconds
+        self._last_cleanup = time.time()
+    
+    async def acquire(self, key: str, cost: int = 1) -> Tuple[bool, Dict[str, Any]]:
+        """
+        Attempt to acquire rate limit tokens.
+        
+        Args:
+            key: Rate limit key (e.g., API key, IP, stream_id)
+            cost: Number of tokens to consume
+            
+        Returns:
+            Tuple of (allowed: bool, metadata: dict with limit, remaining, reset_time)
+        """
+        now = time.time()
+        await self._maybe_cleanup(now)
+        
+        async with self._locks[key]:
+            # Remove expired entries
+            cutoff = now - self.window_seconds
+            self._requests[key] = [ts for ts in self._requests[key] if ts > cutoff]
+            
+            current_count = len(self._requests[key])
+            remaining = max(0, self.max_requests - current_count - cost + 1)
+            allowed = current_count + cost <= self.max_requests
+            
+            if allowed:
+                # Add timestamps for each token consumed
+                self._requests[key].extend([now] * cost)
+            
+            # Calculate reset time (when oldest request expires)
+            reset_time = int(now + self.window_seconds)
+            if self._requests[key]:
+                oldest = min(self._requests[key])
+                reset_time = int(oldest + self.window_seconds)
+            
+            metadata = {
+                "limit": self.max_requests,
+                "remaining": remaining if allowed else 0,
+                "reset": reset_time,
+                "retry_after": 0 if allowed else max(1, int(reset_time - now))
+            }
+            
+            return allowed, metadata
+    
+    async def _maybe_cleanup(self, now: float):
+        """Periodically clean up expired keys to prevent memory leaks."""
+        if now - self._last_cleanup > self._cleanup_interval:
+            cutoff = now - self.window_seconds
+            expired_keys = [
+                k for k, v in self._requests.items()
+                if not v or max(v) < cutoff
+            ]
+            for k in expired_keys:
+                self._requests.pop(k, None)
+                self._locks.pop(k, None)
+            self._last_cleanup = now
+    
+    def get_headers(self, metadata: Dict[str, Any]) -> Dict[str, str]:
+        """Generate rate limit headers for HTTP responses."""
+        return {
+            "X-RateLimit-Limit": str(metadata["limit"]),
+            "X-RateLimit-Remaining": str(metadata["remaining"]),
+            "X-RateLimit-Reset": str(metadata["reset"]),
+        }
 
 
 # ==================== AWS Configuration and Validation ====================
@@ -474,6 +553,21 @@ API_KEY = os.getenv("API_KEY", "")
 ALERT_THRESHOLD = float(os.getenv("SENTIMENT_ALERT_THRESHOLD", "-0.5"))
 ENABLE_AWS = os.getenv("ENABLE_AWS_PERSISTENCE", "true").lower() == "true"
 
+# Rate limiting configuration
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "100"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))  # seconds
+RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"
+
+
+# ==================== Rate Limiter Instances ====================
+# Global rate limiter for API endpoints
+api_rate_limiter = RateLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
+# Stricter rate limiter for Bedrock calls (cost control)
+bedrock_rate_limiter = RateLimiter(
+    int(os.getenv("BEDROCK_RATE_LIMIT_REQUESTS", "20")),
+    int(os.getenv("BEDROCK_RATE_LIMIT_WINDOW", "60"))
+)
+
 
 # ==================== Claude on Bedrock ====================
 class SentimentLabel(str, Enum):
@@ -626,6 +720,18 @@ class SentimentService:
         return self.streams[stream_id]
 
     async def ingest(self, stream_id: str, source: str, texts: List[str]) -> Dict[str, Any]:
+        # Apply Bedrock rate limiting
+        if RATE_LIMIT_ENABLED:
+            # Cost is proportional to number of texts analyzed
+            cost = max(1, len(texts))
+            allowed, metadata = await bedrock_rate_limiter.acquire(f"bedrock:{stream_id}", cost)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Bedrock rate limit exceeded. Please slow down.",
+                    headers=bedrock_rate_limiter.get_headers(metadata)
+                )
+        
         loop = asyncio.get_running_loop()
         analysis = await loop.run_in_executor(None, self.analyzer.analyze, texts)
         now = datetime.utcnow().isoformat()
@@ -709,6 +815,26 @@ def _validate_stream_id(stream_id: str) -> str:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+async def rate_limit_dependency(request: Request, api_key: Optional[str] = Security(api_key_header)):
+    """Rate limiting dependency for API endpoints."""
+    if not RATE_LIMIT_ENABLED:
+        return
+    
+    # Use API key as rate limit key if available, otherwise use client IP
+    client_key = api_key or request.client.host if request.client else "unknown"
+    allowed, metadata = await api_rate_limiter.acquire(f"api:{client_key}")
+    
+    # Add rate limit headers to response
+    request.state.rate_limit_headers = api_rate_limiter.get_headers(metadata)
+    
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Please slow down.",
+            headers=api_rate_limiter.get_headers(metadata)
+        )
+
+
 service = SentimentService()
 
 app = FastAPI(title="LiveStream Sentiment Pulse Analytics", version="1.0.0")
@@ -716,24 +842,40 @@ app.add_middleware(CORSMiddleware, allow_origins=os.getenv("ALLOWED_ORIGINS", "*
                    allow_methods=["*"], allow_headers=["*"])
 
 
+# Add rate limit headers to all responses
+@app.middleware("http")
+async def add_rate_limit_headers(request: Request, call_next):
+    response = await call_next(request)
+    if hasattr(request.state, "rate_limit_headers"):
+        for k, v in request.state.rate_limit_headers.items():
+            response.headers[k] = v
+    return response
+
+
 @app.get("/health")
 async def health():
     return {"status": "healthy", "model": BEDROCK_MODEL_ID, "streams": len(service.streams)}
 
 
-@app.post("/streams/{stream_id}/messages", dependencies=[Depends(require_api_key)])
-async def ingest_messages(stream_id: str, body: TextIngestRequest):
+@app.post("/streams/{stream_id}/messages", dependencies=[Depends(require_api_key), Depends(rate_limit_dependency)])
+async def ingest_messages(stream_id: str, body: TextIngestRequest, request: Request):
     stream_id = _validate_stream_id(stream_id)
     texts = [t for t in (InputValidator.sanitize_text(m) for m in body.messages) if t]
     if not texts:
         raise HTTPException(status_code=400, detail="No usable message text")
     try:
-        return await service.ingest(stream_id, InputValidator.sanitize_text(body.source, 50), texts)
+        result = await service.ingest(stream_id, InputValidator.sanitize_text(body.source, 50), texts)
+        # Add rate limit headers from Bedrock limiter if available
+        if hasattr(request.state, "rate_limit_headers"):
+            pass  # Already added by middleware
+        return result
+    except HTTPException:
+        raise
     except (ValueError, RuntimeError) as e:
         raise HTTPException(status_code=502, detail=f"Sentiment analysis failed: {e}")
 
 
-@app.post("/streams/{stream_id}/frames", dependencies=[Depends(require_api_key)])
+@app.post("/streams/{stream_id}/frames", dependencies=[Depends(require_api_key), Depends(rate_limit_dependency)])
 async def analyze_frame(stream_id: str, body: FrameAnalysisRequest):
     stream_id = _validate_stream_id(stream_id)
     try:
@@ -749,7 +891,7 @@ async def analyze_frame(stream_id: str, body: FrameAnalysisRequest):
     return result
 
 
-@app.get("/streams/{stream_id}/summary", dependencies=[Depends(require_api_key)])
+@app.get("/streams/{stream_id}/summary", dependencies=[Depends(require_api_key), Depends(rate_limit_dependency)])
 async def stream_summary(stream_id: str, window_seconds: int = 300):
     stream_id = _validate_stream_id(stream_id)
     if stream_id not in service.streams:
