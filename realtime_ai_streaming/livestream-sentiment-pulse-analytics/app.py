@@ -1,11 +1,14 @@
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import time
 import unicodedata
+import heapq
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -13,7 +16,6 @@ from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
-import hashlib
 
 import boto3
 from botocore.config import Config
@@ -35,6 +37,7 @@ class RateLimiter:
     """
     Sliding window rate limiter with per-key tracking.
     Thread-safe for async usage with asyncio locks.
+    Uses a background task and a min-heap for efficient expired key cleanup.
     """
     
     def __init__(self, max_requests: int, window_seconds: int):
@@ -43,7 +46,56 @@ class RateLimiter:
         self._requests: Dict[str, List[float]] = defaultdict(list)
         self._locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._cleanup_interval = 60  # seconds
-        self._last_cleanup = time.time()
+        
+        # Heap of (expiration_time, key) for efficient cleanup
+        self._expiration_heap: List[Tuple[float, str]] = []
+        # Current expiration time for each key (to handle stale heap entries)
+        self._current_expiration: Dict[str, float] = {}
+        self._heap_lock = asyncio.Lock()
+        self._cleanup_task: Optional[asyncio.Task] = None
+    
+    def start_cleanup_task(self):
+        """Start the background cleanup task. Must be called when event loop is running."""
+        if self._cleanup_task is None or self._cleanup_task.done():
+            self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+    
+    async def stop_cleanup_task(self):
+        """Stop the background cleanup task."""
+        if self._cleanup_task and not self._cleanup_task.done():
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except asyncio.CancelledError:
+                pass
+    
+    async def _cleanup_loop(self):
+        """Background task that periodically removes expired keys."""
+        try:
+            while True:
+                await asyncio.sleep(self._cleanup_interval)
+                await self._cleanup_expired()
+        except asyncio.CancelledError:
+            logger.debug("RateLimiter cleanup task cancelled")
+            raise
+        except Exception as e:
+            logger.error(f"RateLimiter cleanup task error: {e}")
+    
+    async def _cleanup_expired(self):
+        """Remove keys that have expired based on the heap."""
+        now = time.time()
+        async with self._heap_lock:
+            while self._expiration_heap and self._expiration_heap[0][0] <= now:
+                exp_time, key = heapq.heappop(self._expiration_heap)
+                # Check if this heap entry is stale (key has been updated with a later expiration)
+                if self._current_expiration.get(key) != exp_time:
+                    continue
+                # Key is expired, remove it
+                async with self._locks[key]:
+                    # Double-check expiration while holding the lock
+                    if self._current_expiration.get(key) == exp_time:
+                        self._requests.pop(key, None)
+                        self._locks.pop(key, None)
+                        self._current_expiration.pop(key, None)
     
     async def acquire(self, key: str, cost: int = 1) -> Tuple[bool, Dict[str, Any]]:
         """
@@ -57,10 +109,9 @@ class RateLimiter:
             Tuple of (allowed: bool, metadata: dict with limit, remaining, reset_time)
         """
         now = time.time()
-        await self._maybe_cleanup(now)
         
         async with self._locks[key]:
-            # Remove expired entries
+            # Remove expired entries for this key
             cutoff = now - self.window_seconds
             self._requests[key] = [ts for ts in self._requests[key] if ts > cutoff]
             
@@ -78,6 +129,18 @@ class RateLimiter:
                 oldest = min(self._requests[key])
                 reset_time = int(oldest + self.window_seconds)
             
+            # Update expiration heap
+            if self._requests[key]:
+                latest = max(self._requests[key])
+                new_exp = latest + self.window_seconds
+            else:
+                # No requests, expire immediately (will be cleaned up)
+                new_exp = now
+            
+            async with self._heap_lock:
+                self._current_expiration[key] = new_exp
+                heapq.heappush(self._expiration_heap, (new_exp, key))
+            
             metadata = {
                 "limit": self.max_requests,
                 "remaining": remaining if allowed else 0,
@@ -86,19 +149,6 @@ class RateLimiter:
             }
             
             return allowed, metadata
-    
-    async def _maybe_cleanup(self, now: float):
-        """Periodically clean up expired keys to prevent memory leaks."""
-        if now - self._last_cleanup > self._cleanup_interval:
-            cutoff = now - self.window_seconds
-            expired_keys = [
-                k for k, v in self._requests.items()
-                if not v or max(v) < cutoff
-            ]
-            for k in expired_keys:
-                self._requests.pop(k, None)
-                self._locks.pop(k, None)
-            self._last_cleanup = now
     
     def get_headers(self, metadata: Dict[str, Any]) -> Dict[str, str]:
         """Generate rate limit headers for HTTP responses."""
@@ -275,7 +325,12 @@ class AWSClientManager:
 
 # ==================== Input Validation Framework ====================
 class InputValidator:
-    """Centralized input validation and sanitization framework."""
+    """Centralized input validation and sanitization framework.
+    
+    Note: Regex-based injection detection is a secondary defense-in-depth measure.
+    Primary defenses: parameterized queries for SQL, proper escaping for shell commands,
+    and context-aware output encoding for XSS.
+    """
     
     # Allowed HTML tags and attributes for sanitization
     ALLOWED_TAGS = ['p', 'br', 'strong', 'em', 'u', 'a', 'ul', 'ol', 'li']
@@ -287,24 +342,42 @@ class InputValidator:
     ALPHANUMERIC_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
     UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
     
-    # Dangerous patterns
+    # Dangerous patterns (improved for defense-in-depth)
     SQL_INJECTION_PATTERNS = [
-        re.compile(r"(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bDROP\b|\bCREATE\b|\bALTER\b|\bEXEC\b|\bUNION\b)", re.IGNORECASE),
-        re.compile(r"(--|;--|/\*|\*/|xp_|sp_)", re.IGNORECASE),
-        re.compile(r"(\bOR\b\s+\d+\s*=\s*\d+|\bAND\b\s+\d+\s*=\s*\d+)", re.IGNORECASE),
+        re.compile(r"(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bDROP\b|\bCREATE\b|\bALTER\b|\bEXEC\b|\bEXECUTE\b|\bUNION\b|\bTRUNCATE\b|\bDECLARE\b|\bCAST\b|\bCONVERT\b)", re.IGNORECASE),
+        re.compile(r"(--|;--|/\*|\*/|#|--\+)", re.IGNORECASE),
+        re.compile(r"(\bOR\b\s+\d+\s*=\s*\d+|\bAND\b\s+\d+\s*=\s*\d+|\bOR\b\s+['\"]?\w+['\"]?\s*=\s*['\"]?\w+['\"]?)", re.IGNORECASE),
+        re.compile(r"(\bUNION\b.*\bSELECT\b)", re.IGNORECASE),
+        re.compile(r"(\bINTO\b\s+\bOUTFILE\b|\bINTO\b\s+\bDUMPFILE\b)", re.IGNORECASE),
+        re.compile(r"(\bLOAD_FILE\b\s*\()", re.IGNORECASE),
+        re.compile(r"(\bBENCHMARK\b\s*\()", re.IGNORECASE),
+        re.compile(r"(\bSLEEP\b\s*\()", re.IGNORECASE),
     ]
     
     XSS_PATTERNS = [
         re.compile(r'<script[^>]*>.*?</script>', re.IGNORECASE | re.DOTALL),
         re.compile(r'javascript:', re.IGNORECASE),
+        re.compile(r'vbscript:', re.IGNORECASE),
+        re.compile(r'data:', re.IGNORECASE),
         re.compile(r'on\w+\s*=', re.IGNORECASE),
         re.compile(r'<iframe[^>]*>', re.IGNORECASE),
+        re.compile(r'<object[^>]*>', re.IGNORECASE),
+        re.compile(r'<embed[^>]*>', re.IGNORECASE),
+        re.compile(r'<link[^>]*>', re.IGNORECASE),
+        re.compile(r'<meta[^>]*>', re.IGNORECASE),
+        re.compile(r'<style[^>]*>.*?</style>', re.IGNORECASE | re.DOTALL),
+        re.compile(r'expression\s*\(', re.IGNORECASE),
     ]
     
     COMMAND_INJECTION_PATTERNS = [
         re.compile(r'[;&|`$]'),
         re.compile(r'\$\(.*?\)'),
         re.compile(r'`.*?`'),
+        re.compile(r'\|\|'),
+        re.compile(r'&&'),
+        re.compile(r'\n'),
+        re.compile(r'\r'),
+        re.compile(r'\$\{.*?\}'),
     ]
     
     @classmethod
@@ -621,11 +694,33 @@ class ClaudeSentimentAnalyzer:
             messages=[{"role": "user", "content": f"<messages>\n{numbered}\n</messages>"}],
         )
         stop_reason = getattr(response, 'stop_reason', None)
-        if stop_reason is None and hasattr(response, 'stop'):
-            stop_reason = getattr(response.stop, 'reason', None)
         if stop_reason == "refusal":
             raise RuntimeError("Claude declined to analyze this content")
-        text = "".join(b.text for b in response.content if b.type == "text")
+        
+        # Safely extract text from response content with defensive checks
+        content = getattr(response, 'content', None)
+        if content is None:
+            raise ValueError("Response missing content attribute")
+        
+        # Handle case where content might be a string
+        if isinstance(content, str):
+            text = content
+        else:
+            # Iterate over content blocks safely
+            text_parts = []
+            try:
+                for block in content:
+                    # Use getattr to safely access attributes
+                    block_type = getattr(block, 'type', '')
+                    if block_type == "text":
+                        block_text = getattr(block, 'text', '')
+                        if block_text:
+                            text_parts.append(block_text)
+            except TypeError:
+                # content is not iterable
+                raise ValueError("Response content is not iterable")
+            text = "".join(text_parts)
+        
         parsed = self._extract_json(text)
         results = []
         by_index = {r.get("index"): r for r in parsed.get("results", [])}
@@ -722,9 +817,9 @@ class SentimentService:
     async def ingest(self, stream_id: str, source: str, texts: List[str]) -> Dict[str, Any]:
         # Apply Bedrock rate limiting
         if RATE_LIMIT_ENABLED:
-            # Cost is proportional to number of texts analyzed
-            cost = max(1, len(texts))
-            allowed, metadata = await bedrock_rate_limiter.acquire(f"bedrock:{stream_id}", cost)
+            # Use a global rate limiter with fixed cost per request (1)
+            # to avoid per-stream bucket sharing and inaccurate token estimation
+            allowed, metadata = await bedrock_rate_limiter.acquire("bedrock:global", 1)
             if not allowed:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -803,7 +898,7 @@ api_key_header = APIKeyHeader(name="x-api-key", auto_error=False)
 
 
 def require_api_key(key: Optional[str] = Security(api_key_header)):
-    if API_KEY and key != API_KEY:
+    if API_KEY and not hmac.compare_digest(key or "", API_KEY):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
 
 
@@ -850,6 +945,26 @@ async def add_rate_limit_headers(request: Request, call_next):
         for k, v in request.state.rate_limit_headers.items():
             response.headers[k] = v
     return response
+
+
+@app.on_event("startup")
+async def startup_event():
+    # Start background cleanup tasks for rate limiters
+    api_rate_limiter.start_cleanup_task()
+    bedrock_rate_limiter.start_cleanup_task()
+    # Validate AWS credentials if enabled
+    if ENABLE_AWS:
+        try:
+            AWSClientManager.validate_credentials()
+        except Exception as e:
+            logger.error(f"AWS credential validation failed on startup: {e}")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    # Stop background cleanup tasks
+    await api_rate_limiter.stop_cleanup_task()
+    await bedrock_rate_limiter.stop_cleanup_task()
 
 
 @app.get("/health")
@@ -905,7 +1020,9 @@ async def stream_socket(websocket: WebSocket, stream_id: str):
     if not InputValidator.ALPHANUMERIC_PATTERN.match(stream_id):
         await websocket.close(code=1008)
         return
-    if API_KEY and websocket.headers.get("x-api-key") != API_KEY:
+    # Use query parameter for API key to avoid header logging
+    api_key = websocket.query_params.get("api_key", "")
+    if API_KEY and not hmac.compare_digest(api_key, API_KEY):
         await websocket.close(code=1008)
         return
     await websocket.accept()
