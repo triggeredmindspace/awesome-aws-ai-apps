@@ -3,14 +3,17 @@ import json
 import logging
 import re
 import uuid
+import time
+import random
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Callable, TypeVar
 from dataclasses import dataclass, asdict
 from enum import Enum
+from functools import wraps
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, BotoCoreError
 from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, Field
 from langchain_aws import BedrockEmbeddings
@@ -18,6 +21,7 @@ from langchain_community.vectorstores import OpenSearchVectorSearch
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 from opensearchpy import OpenSearch, RequestsHttpConnection, AWSV4SignerAuth
+from opensearchpy.exceptions import OpenSearchException, ConnectionError as OSConnectionError
 
 # Configure logging
 logging.basicConfig(
@@ -25,6 +29,67 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# Type variable for retry decorator
+T = TypeVar('T')
+
+
+def retry_with_backoff(
+    max_attempts: int = 3,
+    base_delay: float = 1.0,
+    max_delay: float = 30.0,
+    exponential_base: float = 2.0,
+    jitter: bool = True,
+    retryable_exceptions: Tuple[type, ...] = (ClientError, BotoCoreError, OSConnectionError, OpenSearchException)
+) -> Callable[[Callable[..., T]], Callable[..., T]]:
+    """
+    Decorator that retries a function with exponential backoff and optional jitter.
+    
+    Args:
+        max_attempts: Maximum number of attempts (including the first)
+        base_delay: Initial delay in seconds
+        max_delay: Maximum delay in seconds
+        exponential_base: Base for exponential backoff
+        jitter: Whether to add random jitter to delay
+        retryable_exceptions: Exception types that trigger a retry
+    """
+    def decorator(func: Callable[..., T]) -> Callable[..., T]:
+        @wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> T:
+            last_exception = None
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    return func(*args, **kwargs)
+                except retryable_exceptions as e:
+                    last_exception = e
+                    # Check if error is retryable (e.g., throttling, transient network)
+                    if isinstance(e, ClientError):
+                        error_code = e.response.get('Error', {}).get('Code', '')
+                        # Don't retry client errors that won't succeed on retry
+                        if error_code in ('ValidationException', 'AccessDeniedException', 
+                                          'ResourceNotFoundException', 'ConditionalCheckFailedException'):
+                            logger.error(f"Non-retryable error in {func.__name__}: {error_code}")
+                            raise
+                    
+                    if attempt == max_attempts:
+                        logger.error(f"All {max_attempts} attempts failed for {func.__name__}: {last_exception}")
+                        raise
+                    
+                    # Calculate delay with exponential backoff
+                    delay = min(base_delay * (exponential_base ** (attempt - 1)), max_delay)
+                    if jitter:
+                        delay *= (0.5 + random.random())  # Jitter between 0.5x and 1.5x
+                    
+                    logger.warning(
+                        f"Attempt {attempt}/{max_attempts} failed for {func.__name__}: {last_exception}. "
+                        f"Retrying in {delay:.2f}s..."
+                    )
+                    time.sleep(delay)
+            
+            # This should never be reached, but just in case
+            raise last_exception
+        return wrapper
+    return decorator
 
 
 class MeetingType(Enum):
@@ -92,13 +157,23 @@ class AWSConfig:
         self.region = os.environ.get('AWS_REGION', 'us-east-1')
         self.session = boto3.Session(region_name=self.region)
         
-        # Initialize clients
-        self.s3_client = self.session.client('s3')
-        self.dynamodb = self.session.resource('dynamodb')
-        self.lambda_client = self.session.client('lambda')
-        self.stepfunctions_client = self.session.client('stepfunctions')
-        self.bedrock_runtime = self.session.client('bedrock-runtime')
-        self.eventbridge_client = self.session.client('events')
+        # Retry configuration from environment
+        self.max_retries = int(os.environ.get('AWS_MAX_RETRIES', '3'))
+        self.retry_base_delay = float(os.environ.get('AWS_RETRY_BASE_DELAY', '1.0'))
+        self.retry_max_delay = float(os.environ.get('AWS_RETRY_MAX_DELAY', '30.0'))
+        
+        # Initialize clients with retry configuration
+        retry_config = boto3.retry.RetryConfig(
+            max_attempts=self.max_retries,
+            mode='adaptive'
+        )
+        
+        self.s3_client = self.session.client('s3', config=boto3.session.Config(retries=retry_config))
+        self.dynamodb = self.session.resource('dynamodb', config=boto3.session.Config(retries=retry_config))
+        self.lambda_client = self.session.client('lambda', config=boto3.session.Config(retries=retry_config))
+        self.stepfunctions_client = self.session.client('stepfunctions', config=boto3.session.Config(retries=retry_config))
+        self.bedrock_runtime = self.session.client('bedrock-runtime', config=boto3.session.Config(retries=retry_config))
+        self.eventbridge_client = self.session.client('events', config=boto3.session.Config(retries=retry_config))
         
         # Configuration from environment
         self.s3_bucket = os.environ.get('MEETING_TRANSCRIPTS_BUCKET')
@@ -136,7 +211,10 @@ class OpenSearchManager:
             http_auth=self._get_auth(),
             use_ssl=True,
             verify_certs=True,
-            connection_class=RequestsHttpConnection
+            connection_class=RequestsHttpConnection,
+            timeout=30,
+            max_retries=config.max_retries,
+            retry_on_timeout=True
         )
         
         # Initialize embeddings
@@ -153,7 +231,8 @@ class OpenSearchManager:
             http_auth=self._get_auth(),
             use_ssl=True,
             verify_certs=True,
-            connection_class=RequestsHttpConnection
+            connection_class=RequestsHttpConnection,
+            timeout=30
         )
     
     def _get_auth(self):
@@ -164,6 +243,7 @@ class OpenSearchManager:
             'es'
         )
     
+    @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=10.0)
     def create_index_if_not_exists(self):
         """Create OpenSearch index with proper mappings if it doesn't exist."""
         index_body = {
@@ -202,6 +282,7 @@ class OpenSearchManager:
             logger.error(f"Error creating index: {str(e)}")
             raise
     
+    @retry_with_backoff(max_attempts=3, base_delay=2.0, max_delay=20.0)
     def index_transcript(self, meeting_id: str, transcript: str, 
                         metadata: MeetingMetadata, chunks: List[Dict[str, Any]]):
         """Index meeting transcript chunks with metadata."""
@@ -230,6 +311,7 @@ class OpenSearchManager:
             logger.error(f"Error indexing transcript: {str(e)}")
             raise
     
+    @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=15.0)
     def search(self, query: str, filters: Optional[Dict[str, Any]] = None, 
                k: int = 5) -> List[Document]:
         """Perform semantic search with optional filters."""
@@ -281,6 +363,7 @@ class DynamoDBManager:
         self.config = config
         self.table = config.dynamodb.Table(config.dynamodb_table)
     
+    @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=10.0)
     def store_meeting_metadata(self, metadata: MeetingMetadata):
         """Store meeting metadata in DynamoDB."""
         try:
@@ -297,6 +380,7 @@ class DynamoDBManager:
             logger.error(f"Error storing meeting metadata: {str(e)}")
             raise
     
+    @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=10.0)
     def store_action_items(self, action_items: List[ActionItem]):
         """Store extracted action items."""
         try:
@@ -323,6 +407,7 @@ class DynamoDBManager:
             logger.error(f"Error storing action items: {str(e)}")
             raise
     
+    @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=10.0)
     def store_decisions(self, decisions: List[Decision]):
         """Store extracted decisions."""
         try:
@@ -349,6 +434,7 @@ class DynamoDBManager:
             logger.error(f"Error storing decisions: {str(e)}")
             raise
     
+    @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=5.0)
     def get_meeting_metadata(self, meeting_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve meeting metadata."""
         try:
@@ -364,6 +450,7 @@ class DynamoDBManager:
             logger.error(f"Error retrieving meeting metadata: {str(e)}")
             return None
     
+    @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=5.0)
     def query_action_items_by_assignee(self, assignee: str, 
                                        status: Optional[str] = None) -> List[Dict[str, Any]]:
         """Query action items by assignee."""
@@ -388,6 +475,7 @@ class DynamoDBManager:
             logger.error(f"Error querying action items: {str(e)}")
             return []
     
+    @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=5.0)
     def query_meetings_by_date_range(self, start_date: datetime, 
                                      end_date: datetime) -> List[Dict[str, Any]]:
         """Query meetings by date range."""
@@ -456,6 +544,12 @@ class ClaudeClient:
             self._client = AnthropicBedrockMantle(aws_region=self.region)
         return self._client
 
+    @retry_with_backoff(
+        max_attempts=3, 
+        base_delay=2.0, 
+        max_delay=30.0,
+        retryable_exceptions=(Exception,)  # Catch all for Bedrock since it wraps various errors
+    )
     def complete(self, system: str, user: str, effort: str = 'medium') -> str:
         response = self.client.messages.create(
             model=self.model_id,
@@ -564,6 +658,7 @@ class MeetingNavigator:
         self.db = db or DynamoDBManager(self.config)
         self.processor = processor or TranscriptProcessor(self.config)
 
+    @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=15.0)
     def ingest(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         segments = payload.get('transcript') or []
         if not segments:
@@ -581,9 +676,7 @@ class MeetingNavigator:
             organizer=payload.get('organizer', ''), tags=list(payload.get('tags', [])))
 
         if self.config.s3_bucket:
-            self.config.s3_client.put_object(
-                Bucket=self.config.s3_bucket, Key=f"transcripts/{meeting_id}.json",
-                Body=json.dumps(payload).encode(), ServerSideEncryption='AES256')
+            self._upload_to_s3(meeting_id, payload)
         insights, actions, decisions = self.processor.extract_insights(meeting_id, segments)
         self.db.store_meeting_metadata(metadata)
         if actions:
@@ -597,6 +690,14 @@ class MeetingNavigator:
                 'action_items': [asdict(a) | {'due_date': a.due_date.isoformat() if a.due_date else None}
                                  for a in actions],
                 'decisions': [asdict(d) for d in decisions]}
+
+    @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=10.0)
+    def _upload_to_s3(self, meeting_id: str, payload: Dict[str, Any]):
+        """Upload transcript to S3 with retry logic."""
+        self.config.s3_client.put_object(
+            Bucket=self.config.s3_bucket, Key=f"transcripts/{meeting_id}.json",
+            Body=json.dumps(payload).encode(), ServerSideEncryption='AES256')
+        logger.info(f"Uploaded transcript to S3: {meeting_id}")
 
     def query(self, question: str, max_results: int = 5,
               filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -655,6 +756,13 @@ def ingest_meeting(payload: Dict[str, Any], x_api_key: Optional[str] = Header(No
         return get_navigator().ingest(payload)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except ClientError as e:
+        error_code = e.response.get('Error', {}).get('Code', 'Unknown')
+        logger.error(f"AWS error during ingestion: {error_code} - {e}")
+        raise HTTPException(status_code=502, detail=f"AWS service error: {error_code}")
+    except Exception as e:
+        logger.error(f"Unexpected error during ingestion: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.post('/query')
@@ -667,23 +775,37 @@ def query_meetings(body: QueryRequest, x_api_key: Optional[str] = Header(None)):
         filters['participants'] = body.participants
     if body.meeting_type:
         filters['meeting_type'] = body.meeting_type
-    return get_navigator().query(body.query, body.max_results, filters or None)
+    try:
+        return get_navigator().query(body.query, body.max_results, filters or None)
+    except Exception as e:
+        logger.error(f"Error during query: {e}")
+        raise HTTPException(status_code=500, detail="Query processing failed")
 
 
 @app.get('/meetings/{meeting_id}')
 def meeting_details(meeting_id: str, x_api_key: Optional[str] = Header(None)):
     _check_key(x_api_key)
-    item = get_navigator().db.get_meeting_metadata(meeting_id)
-    if not item:
-        raise HTTPException(status_code=404, detail="Meeting not found")
-    return json.loads(json.dumps(item, default=str))
+    try:
+        item = get_navigator().db.get_meeting_metadata(meeting_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Meeting not found")
+        return json.loads(json.dumps(item, default=str))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error retrieving meeting {meeting_id}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve meeting")
 
 
 @app.get('/action-items')
 def action_items(assignee: str, x_api_key: Optional[str] = Header(None)):
     _check_key(x_api_key)
-    items = get_navigator().db.query_action_items_by_assignee(assignee)
-    return json.loads(json.dumps(items, default=str))
+    try:
+        items = get_navigator().db.query_action_items_by_assignee(assignee)
+        return json.loads(json.dumps(items, default=str))
+    except Exception as e:
+        logger.error(f"Error querying action items for {assignee}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to query action items")
 
 
 def run_streamlit_ui():

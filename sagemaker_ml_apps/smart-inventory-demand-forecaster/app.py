@@ -6,8 +6,10 @@ from typing import List, Dict, Optional, Any, Tuple
 from decimal import Decimal
 from enum import Enum
 import re
+from functools import lru_cache
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,16 +38,53 @@ EVENTBRIDGE_BUS_NAME = os.getenv('EVENTBRIDGE_BUS_NAME', 'inventory-events')
 CLOUDWATCH_NAMESPACE = os.getenv('CLOUDWATCH_NAMESPACE', 'InventoryForecaster')
 ALLOWED_ORIGINS = os.getenv('ALLOWED_ORIGINS', '').split(',') if os.getenv('ALLOWED_ORIGINS') else []
 
-# Initialize AWS clients
-s3_client = boto3.client('s3', region_name=AWS_REGION)
-sagemaker_client = boto3.client('sagemaker', region_name=AWS_REGION)
-sagemaker_runtime = boto3.client('sagemaker-runtime', region_name=AWS_REGION)
-lambda_client = boto3.client('lambda', region_name=AWS_REGION)
-apigateway_client = boto3.client('apigatewayv2', region_name=AWS_REGION)
-ecs_client = boto3.client('ecs', region_name=AWS_REGION)
-eventbridge_client = boto3.client('events', region_name=AWS_REGION)
-cloudwatch_client = boto3.client('cloudwatch', region_name=AWS_REGION)
-secretsmanager_client = boto3.client('secretsmanager', region_name=AWS_REGION)
+# Boto3 configuration with connection pooling and retries
+BOTO3_CONFIG = Config(
+    max_pool_connections=50,
+    retries={
+        'max_attempts': 3,
+        'mode': 'adaptive'
+    }
+)
+
+_boto3_session = boto3.Session()
+
+
+def get_s3_client():
+    return _boto3_session.client('s3', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_sagemaker_client():
+    return _boto3_session.client('sagemaker', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_sagemaker_runtime_client():
+    return _boto3_session.client('sagemaker-runtime', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_lambda_client():
+    return _boto3_session.client('lambda', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_apigateway_client():
+    return _boto3_session.client('apigatewayv2', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_ecs_client():
+    return _boto3_session.client('ecs', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_eventbridge_client():
+    return _boto3_session.client('events', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_cloudwatch_client():
+    return _boto3_session.client('cloudwatch', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+def get_secretsmanager_client():
+    return _boto3_session.client('secretsmanager', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -157,11 +196,11 @@ def get_opensearch_client() -> Optional[OpenSearch]:
             connection_class=RequestsHttpConnection
         )
         return client
-    except NoCredentialsError as e:
-        logger.error(f"No AWS credentials found: {str(e)}. Please configure IAM role or credentials.")
+    except NoCredentialsError:
+        logger.error("No AWS credentials found. Please configure IAM role or credentials.")
         return None
-    except Exception as e:
-        logger.error(f"Failed to initialize OpenSearch client: {str(e)}")
+    except Exception:
+        logger.error("Failed to initialize OpenSearch client")
         return None
 
 
@@ -183,7 +222,7 @@ def publish_cloudwatch_metric(metric_name: str, value: float, unit: str = 'Count
         if dimensions:
             metric_data['Dimensions'] = dimensions
         
-        cloudwatch_client.put_metric_data(
+        get_cloudwatch_client().put_metric_data(
             Namespace=CLOUDWATCH_NAMESPACE,
             MetricData=[metric_data]
         )
@@ -195,7 +234,7 @@ def publish_cloudwatch_metric(metric_name: str, value: float, unit: str = 'Count
 def publish_event(detail_type: str, detail: Dict[str, Any]):
     """Publish event to EventBridge."""
     try:
-        eventbridge_client.put_events(
+        get_eventbridge_client().put_events(
             Entries=[{
                 'Source': 'inventory.forecaster',
                 'DetailType': detail_type,
@@ -209,17 +248,17 @@ def publish_event(detail_type: str, detail: Dict[str, Any]):
 
 
 def sanitize_string(value: str, max_length: int = 1000) -> str:
-    """Sanitize string values to prevent injection attacks."""
+    """Sanitize string values by removing control characters and limiting length.
+    
+    Note: This function does NOT perform XSS filtering. XSS prevention must be
+    handled at render time with context-aware output encoding (HTML, JS, CSS, URL, etc.).
+    """
     if not isinstance(value, str):
         return str(value)
     
     # Remove control characters and limit length
     sanitized = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', value)
     sanitized = sanitized[:max_length]
-    
-    # Remove potential script tags and SQL injection patterns
-    sanitized = re.sub(r'<script[^>]*>.*?</script>', '', sanitized, flags=re.IGNORECASE | re.DOTALL)
-    sanitized = re.sub(r'javascript:', '', sanitized, flags=re.IGNORECASE)
     
     return sanitized.strip()
 
@@ -318,7 +357,7 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
     """Load historical sales data from S3."""
     try:
         key = f"historical_data/{warehouse_id}/{product_id}.csv"
-        obj = s3_client.get_object(Bucket=S3_BUCKET, Key=key)
+        obj = get_s3_client().get_object(Bucket=S3_BUCKET, Key=key)
         
         # Define expected schema
         expected_columns = ['date', 'demand', 'price', 'promotions']
@@ -329,13 +368,31 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
         }
         
         try:
-            # Read CSV with error handling
-            df = pd.read_csv(
-                obj['Body'],
-                parse_dates=['date'],
-                on_bad_lines='skip',
-                encoding='utf-8'
-            )
+            # Read CSV with error handling - use 'warn' to log bad lines, fallback to 'skip' for older pandas
+            try:
+                df = pd.read_csv(
+                    obj['Body'],
+                    parse_dates=['date'],
+                    on_bad_lines='warn',
+                    encoding='utf-8'
+                )
+            except TypeError:
+                # Older pandas version doesn't support 'warn'
+                logger.warning("Pandas version does not support on_bad_lines='warn', falling back to 'skip'. Bad lines will be skipped without individual warnings.")
+                df = pd.read_csv(
+                    obj['Body'],
+                    parse_dates=['date'],
+                    on_bad_lines='skip',
+                    encoding='utf-8'
+                )
+            
+            # Log number of rows read
+            logger.info(f"Read {len(df)} rows from historical data for {product_id} in {warehouse_id}")
+            
+            # Validate row count against expected minimum (at least 10 rows for meaningful analysis)
+            MIN_EXPECTED_ROWS = 10
+            if len(df) < MIN_EXPECTED_ROWS:
+                logger.warning(f"Only {len(df)} rows found for {product_id} in {warehouse_id}, expected at least {MIN_EXPECTED_ROWS}. This may indicate data quality issues.")
             
             # Validate required columns exist
             missing_columns = set(expected_columns) - set(df.columns)
@@ -388,7 +445,7 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
             
         except pd.errors.ParserError as e:
             logger.error(f"CSV parsing error for {product_id}: {str(e)}")
-            raise ValueError(f"Could not parse historical data for {product_id}")
+            raise ValueError(f"Could not parse historical data for {product_id}") from e
 
     except ClientError as e:
         code = e.response.get('Error', {}).get('Code', '')
@@ -405,6 +462,13 @@ MIN_HISTORICAL_DAYS = int(os.getenv('MIN_HISTORICAL_DAYS', '14'))
 CONFIDENCE_INTERVAL = float(os.getenv('CONFIDENCE_INTERVAL', '0.95'))
 
 
+@lru_cache(maxsize=128)
+def _cached_residual_std(series_values: tuple) -> float:
+    """Compute residual standard deviation with caching."""
+    series = pd.Series(series_values)
+    return float((series - series.rolling(7, min_periods=1).mean()).std() or 0.0)
+
+
 def statistical_forecast(df: pd.DataFrame, horizon: int, confidence: float = CONFIDENCE_INTERVAL) -> pd.DataFrame:
     """Day-of-week-seasonal exponential smoothing; used when no SageMaker endpoint is available."""
     series = df.set_index('date')['demand'].astype(float).resample('D').sum()
@@ -413,7 +477,8 @@ def statistical_forecast(df: pd.DataFrame, horizon: int, confidence: float = CON
     level = series.ewm(alpha=0.3, adjust=False).mean().iloc[-1]
     overall = series.mean() or 1.0
     weekday_factor = (series.groupby(series.index.dayofweek).mean() / overall).reindex(range(7)).fillna(1.0)
-    residual_std = float((series - series.rolling(7, min_periods=1).mean()).std() or 0.0)
+    # Use cached residual standard deviation
+    residual_std = _cached_residual_std(tuple(series.values))
     z = float(stats.norm.ppf(0.5 + confidence / 2))
     dates = pd.date_range(series.index[-1] + timedelta(days=1), periods=horizon, freq='D')
     mean = np.array([level * weekday_factor[d.dayofweek] for d in dates])
@@ -433,15 +498,25 @@ def sagemaker_forecast(df: pd.DataFrame, horizon: int) -> Optional[pd.DataFrame]
                           'quantiles': ['0.05', '0.5', '0.95']},
     }
     try:
-        resp = sagemaker_runtime.invoke_endpoint(EndpointName=SAGEMAKER_ENDPOINT_NAME,
+        resp = get_sagemaker_runtime_client().invoke_endpoint(EndpointName=SAGEMAKER_ENDPOINT_NAME,
                                                  ContentType='application/json', Body=json.dumps(payload))
         pred = json.loads(resp['Body'].read())['predictions'][0]
     except Exception as e:
         logger.warning(f"SageMaker forecast failed, falling back to statistical model: {e}")
         return None
+    
+    # Validate response structure before accessing keys
+    if 'quantiles' not in pred:
+        logger.warning("SageMaker response missing 'quantiles', falling back to statistical model")
+        return None
+    quantiles = pred['quantiles']
+    if '0.05' not in quantiles or '0.95' not in quantiles:
+        logger.warning("SageMaker response missing required quantile keys (0.05, 0.95), falling back to statistical model")
+        return None
+    
     dates = pd.date_range(series.index[-1] + timedelta(days=1), periods=len(pred['mean']), freq='D')
     out = pd.DataFrame({'date': dates, 'mean': pred['mean'],
-                        'lower': pred['quantiles']['0.05'], 'upper': pred['quantiles']['0.95']})
+                        'lower': quantiles['0.05'], 'upper': quantiles['0.95']})
     return out.head(horizon)
 
 
