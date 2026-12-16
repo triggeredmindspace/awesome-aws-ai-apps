@@ -27,6 +27,9 @@ BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "anthropic.claude-v2")
 ANOMALY_THRESHOLD = float(os.getenv("ANOMALY_THRESHOLD", "0.8"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 METRICS_NAMESPACE = os.getenv("METRICS_NAMESPACE", "LoginsightAutoResponder")
+# Dead letter queue for failed log events
+DLQ_QUEUE_URL = os.getenv("DLQ_QUEUE_URL")            # optional SQS queue URL for failed events
+DLQ_MAX_RETRIES = int(os.getenv("DLQ_MAX_RETRIES", "3"))
 
 # ----------------------------------------------------------------------
 # Structured JSON logging with correlation ID support
@@ -168,6 +171,11 @@ def validate_config() -> List[str]:
     }:
         warnings.append(f"BEDROCK_MODEL_ID '{BEDROCK_MODEL_ID}' may not be available in this region")
     
+    if DLQ_QUEUE_URL:
+        # Basic URL format validation
+        if not DLQ_QUEUE_URL.startswith("https://sqs.") or ".amazonaws.com/" not in DLQ_QUEUE_URL:
+            warnings.append(f"DLQ_QUEUE_URL '{DLQ_QUEUE_URL}' does not appear to be a valid SQS queue URL")
+    
     return warnings
 
 
@@ -192,6 +200,7 @@ boto_config = Config(
 cloudwatch_logs = boto3.client("logs", config=boto_config)
 s3_client = boto3.client("s3", config=boto_config)
 secrets_manager = boto3.client("secretsmanager", config=boto_config)
+sqs_client = boto3.client("sqs", config=boto_config) if DLQ_QUEUE_URL else None
 
 # ----------------------------------------------------------------------
 # OpenSearch client (uses signed requests)
@@ -319,6 +328,57 @@ def _generate_incident_id() -> str:
     return str(uuid.uuid4())
 
 
+def _send_to_dlq(event: Dict[str, Any], error: str, retry_count: int = 0) -> bool:
+    """
+    Send a failed log event to the dead letter queue (SQS) for later reprocessing.
+    Returns True if successfully queued, False otherwise.
+    """
+    if not sqs_client or not DLQ_QUEUE_URL:
+        logger.debug("DLQ not configured, skipping dead letter queue")
+        return False
+
+    # Check retry limit
+    if retry_count >= DLQ_MAX_RETRIES:
+        logger.warning("Max DLQ retries exceeded, dropping event", extra={"retry_count": retry_count, "max_retries": DLQ_MAX_RETRIES})
+        emit_metric("DLQMaxRetriesExceeded")
+        return False
+
+    dlq_message = {
+        "original_event": event,
+        "error": error,
+        "retry_count": retry_count + 1,
+        "failed_at": datetime.now(timezone.utc).isoformat(),
+        "correlation_id": get_correlation_id(),
+    }
+
+    start_time = time.time()
+    try:
+        sqs_client.send_message(
+            QueueUrl=DLQ_QUEUE_URL,
+            MessageBody=json.dumps(dlq_message, default=str),
+            MessageAttributes={
+                "RetryCount": {
+                    "StringValue": str(retry_count + 1),
+                    "DataType": "Number"
+                },
+                "ErrorType": {
+                    "StringValue": error.split(":")[0] if ":" in error else "UnknownError",
+                    "DataType": "String"
+                }
+            }
+        )
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Event sent to DLQ", extra={"retry_count": retry_count + 1, "duration_ms": duration_ms})
+        emit_metric("DLQSendSuccess", dimensions={"RetryCount": str(retry_count + 1)})
+        emit_metric("DLQSendLatency", value=duration_ms, unit="Milliseconds")
+        return True
+    except (BotoCoreError, ClientError) as exc:
+        duration_ms = (time.time() - start_time) * 1000
+        logger.error("Failed to send event to DLQ", extra={"error": str(exc), "duration_ms": duration_ms})
+        emit_metric("DLQSendFailure", dimensions={"ErrorType": type(exc).__name__})
+        return False
+
+
 # ----------------------------------------------------------------------
 # Core processing logic with metrics
 # ----------------------------------------------------------------------
@@ -418,6 +478,8 @@ def process_log_event(event: Dict[str, Any]) -> None:
     except Exception as exc:
         logger.exception("Failed to process log event", extra={"error": str(exc)})
         emit_metric("LogEventProcessingFailure", dimensions={"ErrorType": type(exc).__name__})
+        # Send the entire event to DLQ for reprocessing
+        _send_to_dlq(event, str(exc))
     finally:
         duration_ms = (time.time() - start_time) * 1000
         logger.info("Log event processing completed", extra={"duration_ms": duration_ms})
@@ -479,10 +541,15 @@ def _process_s3_object(bucket: str, key: str) -> None:
         duration_ms = (time.time() - start_time) * 1000
         logger.error("Failed to read S3 object", extra={"bucket": bucket, "key": key, "error": str(exc), "duration_ms": duration_ms})
         emit_metric("S3ObjectReadFailure", dimensions={"Bucket": bucket, "ErrorType": type(exc).__name__})
+        # Send S3 event to DLQ for retry
+        s3_event = {"Records": [{"s3": {"bucket": {"name": bucket}, "object": {"key": key}}, "eventSource": "aws:s3"}]}
+        _send_to_dlq(s3_event, str(exc))
     except Exception as exc:
         duration_ms = (time.time() - start_time) * 1000
         logger.exception("Unexpected error processing S3 object", extra={"bucket": bucket, "key": key, "error": str(exc), "duration_ms": duration_ms})
         emit_metric("S3ObjectProcessingFailure", dimensions={"Bucket": bucket, "ErrorType": type(exc).__name__})
+        s3_event = {"Records": [{"s3": {"bucket": {"name": bucket}, "object": {"key": key}}, "eventSource": "aws:s3"}]}
+        _send_to_dlq(s3_event, str(exc))
 
 
 def _notify_incident(incident: Dict[str, Any]) -> None:
@@ -516,6 +583,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     except Exception as exc:
         logger.exception("Lambda handler failed", extra={"error": str(exc)})
         emit_metric("LambdaFailure", dimensions={"ErrorType": type(exc).__name__})
+        # Send failed event to DLQ
+        _send_to_dlq(event, str(exc))
         return {"statusCode": 500, "body": json.dumps({"status": "error", "error": str(exc)})}
     finally:
         duration_ms = (time.time() - start_time) * 1000

@@ -5,6 +5,7 @@ import re
 import uuid
 import time
 import random
+import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import List, Dict, Any, Optional, Tuple, Callable, TypeVar
@@ -15,7 +16,7 @@ from functools import wraps
 import boto3
 from botocore.exceptions import ClientError, BotoCoreError
 from fastapi import FastAPI, HTTPException, Header
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from langchain_aws import BedrockEmbeddings
 from langchain_community.vectorstores import OpenSearchVectorSearch
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -370,8 +371,8 @@ class DynamoDBManager:
             item = metadata.to_dict()
             item['pk'] = f"MEETING#{metadata.meeting_id}"
             item['sk'] = "METADATA"
-            item['gsi1pk'] = f"DATE#{metadata.date.strftime('%Y-%m-%d')}"
-            item['gsi1sk'] = metadata.meeting_id
+            item['gsi1pk'] = "MEETINGS"
+            item['gsi1sk'] = f"{metadata.date.strftime('%Y-%m-%d')}#{metadata.meeting_id}"
             
             self.table.put_item(Item=item)
             logger.info(f"Stored metadata for meeting {metadata.meeting_id}")
@@ -478,22 +479,33 @@ class DynamoDBManager:
     @retry_with_backoff(max_attempts=3, base_delay=0.5, max_delay=5.0)
     def query_meetings_by_date_range(self, start_date: datetime, 
                                      end_date: datetime) -> List[Dict[str, Any]]:
-        """Query meetings by date range."""
+        """Query meetings by date range using a single query on GSI1."""
+        # Handle case where start_date > end_date to prevent unexpected behavior
+        if start_date > end_date:
+            logger.warning(f"start_date {start_date} is after end_date {end_date}, returning empty list")
+            return []
+            
         try:
             meetings = []
-            current_date = start_date
+            start_key = start_date.strftime('%Y-%m-%d')
+            end_key = end_date.strftime('%Y-%m-%d') + '\uffff'
             
-            while current_date <= end_date:
-                date_str = current_date.strftime('%Y-%m-%d')
-                response = self.table.query(
-                    IndexName='GSI1',
-                    KeyConditionExpression='gsi1pk = :pk',
-                    ExpressionAttributeValues={
-                        ':pk': f"DATE#{date_str}"
-                    }
-                )
+            query_params = {
+                'IndexName': 'GSI1',
+                'KeyConditionExpression': 'gsi1pk = :pk AND gsi1sk BETWEEN :start AND :end',
+                'ExpressionAttributeValues': {
+                    ':pk': 'MEETINGS',
+                    ':start': start_key,
+                    ':end': end_key
+                }
+            }
+            
+            while True:
+                response = self.table.query(**query_params)
                 meetings.extend(response.get('Items', []))
-                current_date += timedelta(days=1)
+                if 'LastEvaluatedKey' not in response:
+                    break
+                query_params['ExclusiveStartKey'] = response['LastEvaluatedKey']
             
             return meetings
             
@@ -506,11 +518,53 @@ BEDROCK_MODEL_ID = os.environ.get('BEDROCK_MODEL_ID', 'anthropic.claude-sonnet-5
 LLM_MAX_TOKENS = int(os.environ.get('LLM_MAX_TOKENS', '4096'))
 
 
-def _extract_json(text: str) -> Dict[str, Any]:
-    start, end = text.find('{'), text.rfind('}')
-    if start == -1 or end == -1:
-        raise ValueError("Model response did not contain JSON")
-    return json.loads(text[start:end + 1])
+class ExtractedActionItem(BaseModel):
+    """Pydantic model for extracted action item from LLM."""
+    model_config = ConfigDict(extra='ignore')
+    description: str
+    assignee: str
+    due_date: Optional[str] = None
+    timestamp: str
+    context: str
+
+
+class ExtractedDecision(BaseModel):
+    """Pydantic model for extracted decision from LLM."""
+    model_config = ConfigDict(extra='ignore')
+    description: str
+    decision_maker: str
+    timestamp: str
+    context: str
+    impact: str
+
+
+class ExtractionResult(BaseModel):
+    """Pydantic model for the full extraction result from LLM."""
+    model_config = ConfigDict(extra='ignore')
+    summary: str
+    topics: List[str]
+    action_items: List[ExtractedActionItem] = []
+    decisions: List[ExtractedDecision] = []
+
+
+def _extract_json(text: str) -> ExtractionResult:
+    """Extract and validate JSON from LLM response using Pydantic models."""
+    # Try to parse the entire text as JSON first
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # If that fails, try to extract the JSON substring
+        start = text.find('{')
+        end = text.rfind('}')
+        if start == -1 or end == -1:
+            raise ValueError("Model response did not contain JSON")
+        try:
+            data = json.loads(text[start:end+1])
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse JSON from model response: {e}")
+    
+    # Validate with Pydantic model
+    return ExtractionResult(**data)
 
 
 def _parse_timestamp(value: Any) -> float:
@@ -615,24 +669,24 @@ class TranscriptProcessor:
                                    f"<transcript>\n{self.render_transcript(segments)}\n</transcript>")
         data = _extract_json(raw)
         actions = []
-        for a in data.get('action_items', []):
+        for a in data.action_items:
             due = None
-            if a.get('due_date'):
+            if a.due_date:
                 try:
-                    due = datetime.fromisoformat(str(a['due_date']))
+                    due = datetime.fromisoformat(str(a.due_date))
                 except ValueError:
                     due = None
             actions.append(ActionItem(
                 action_id=str(uuid.uuid4()), meeting_id=meeting_id,
-                description=str(a.get('description', '')), assignee=str(a.get('assignee') or 'Unassigned'),
-                due_date=due, status='open', timestamp=_parse_timestamp(a.get('timestamp', 0)),
-                context=str(a.get('context', ''))))
+                description=a.description, assignee=a.assignee or 'Unassigned',
+                due_date=due, status='open', timestamp=_parse_timestamp(a.timestamp),
+                context=a.context))
         decisions = [Decision(
             decision_id=str(uuid.uuid4()), meeting_id=meeting_id,
-            description=str(d.get('description', '')), decision_maker=str(d.get('decision_maker') or 'Group'),
-            timestamp=_parse_timestamp(d.get('timestamp', 0)), context=str(d.get('context', '')),
-            impact=str(d.get('impact', 'medium'))) for d in data.get('decisions', [])]
-        return {'summary': data.get('summary', ''), 'topics': data.get('topics', [])}, actions, decisions
+            description=d.description, decision_maker=d.decision_maker or 'Group',
+            timestamp=_parse_timestamp(d.timestamp), context=d.context,
+            impact=d.impact) for d in data.decisions]
+        return {'summary': data.summary, 'topics': data.topics}, actions, decisions
 
     def answer(self, question: str, documents: List[Document]) -> Dict[str, Any]:
         excerpts = '\n\n'.join(
@@ -664,9 +718,11 @@ class MeetingNavigator:
         if not segments:
             raise ValueError("transcript must contain at least one segment")
         meeting_id = payload.get('meeting_id') or str(uuid.uuid4())
+        meeting_type_str = payload.get('meeting_type', 'other')
         try:
-            meeting_type = MeetingType(payload.get('meeting_type', 'other'))
+            meeting_type = MeetingType(meeting_type_str)
         except ValueError:
+            logger.warning(f"Invalid meeting_type '{meeting_type_str}' provided, defaulting to OTHER")
             meeting_type = MeetingType.OTHER
         date = datetime.fromisoformat(str(payload.get('date', datetime.utcnow().isoformat())).replace('Z', '+00:00'))
         metadata = MeetingMetadata(
@@ -729,7 +785,10 @@ class QueryRequest(BaseModel):
 
 app = FastAPI(title="Meeting Context Navigator", version="1.0.0")
 _navigator: Optional[MeetingNavigator] = None
-API_KEY = os.environ.get('API_KEY', '')
+API_KEY = os.environ.get('API_KEY')
+
+if not API_KEY:
+    raise ValueError("API_KEY environment variable must be set")
 
 
 def get_navigator() -> MeetingNavigator:
@@ -740,7 +799,9 @@ def get_navigator() -> MeetingNavigator:
 
 
 def _check_key(x_api_key: Optional[str]):
-    if API_KEY and x_api_key != API_KEY:
+    if not API_KEY:
+        raise HTTPException(status_code=500, detail="API key not configured")
+    if not x_api_key or not secrets.compare_digest(x_api_key, API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
