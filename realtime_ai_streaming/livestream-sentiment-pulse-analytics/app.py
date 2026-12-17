@@ -28,7 +28,109 @@ from pydantic import BaseModel, Field, validator
 import uvicorn
 import bleach
 
-logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'), format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+
+# ==================== Structured Logging ====================
+class CorrelationIdFilter(logging.Filter):
+    """Add correlation ID to log records."""
+    
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Get correlation ID from context variable if available
+        correlation_id = getattr(record, 'correlation_id', None)
+        if correlation_id is None:
+            # Try to get from contextvars (set by middleware)
+            try:
+                import contextvars
+                correlation_id = _correlation_id_var.get()
+            except (ImportError, LookupError):
+                correlation_id = "-"
+        record.correlation_id = correlation_id
+        return True
+
+
+class StructuredFormatter(logging.Formatter):
+    """JSON formatter for structured logging."""
+    
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.default_fields = {
+            "service": "livestream-sentiment",
+            "version": "1.0.0",
+        }
+    
+    def format(self, record: logging.LogRecord) -> str:
+        log_data = {
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "correlation_id": getattr(record, 'correlation_id', '-'),
+            **self.default_fields,
+        }
+        
+        # Add extra fields from record
+        for key, value in record.__dict__.items():
+            if key not in {
+                'name', 'msg', 'args', 'created', 'filename', 'funcName',
+                'levelname', 'levelno', 'lineno', 'module', 'msecs',
+                'message', 'pathname', 'process', 'processName', 'relativeCreated',
+                'thread', 'threadName', 'exc_info', 'exc_text', 'stack_info',
+                'correlation_id'
+            }:
+                # Convert non-serializable values
+                try:
+                    json.dumps(value)
+                    log_data[key] = value
+                except (TypeError, ValueError):
+                    log_data[key] = str(value)
+        
+        # Add exception info if present
+        if record.exc_info:
+            log_data["exception"] = self.formatException(record.exc_info)
+        
+        return json.dumps(log_data, ensure_ascii=False)
+
+
+# Context variable for correlation ID
+try:
+    import contextvars
+    _correlation_id_var: contextvars.ContextVar[str] = contextvars.ContextVar('correlation_id', default='-')
+except ImportError:
+    _correlation_id_var = None
+
+
+def setup_logging():
+    """Configure structured logging based on environment."""
+    log_level = os.getenv('LOG_LEVEL', 'INFO').upper()
+    log_format = os.getenv('LOG_FORMAT', 'json').lower()  # 'json' or 'text'
+    
+    root_logger = logging.getLogger()
+    root_logger.setLevel(log_level)
+    
+    # Clear existing handlers
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+    
+    handler = logging.StreamHandler()
+    handler.addFilter(CorrelationIdFilter())
+    
+    if log_format == 'json':
+        handler.setFormatter(StructuredFormatter())
+    else:
+        handler.setFormatter(logging.Formatter(
+            '%(asctime)s - %(name)s - %(levelname)s - [%(correlation_id)s] - %(message)s'
+        ))
+    
+    root_logger.addHandler(handler)
+    
+    # Reduce noise from third-party loggers
+    logging.getLogger('botocore').setLevel(logging.WARNING)
+    logging.getLogger('boto3').setLevel(logging.WARNING)
+    logging.getLogger('urllib3').setLevel(logging.WARNING)
+    logging.getLogger('anthropic').setLevel(logging.WARNING)
+
+
+# Initialize logging
+setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -78,7 +180,7 @@ class RateLimiter:
             logger.debug("RateLimiter cleanup task cancelled")
             raise
         except Exception as e:
-            logger.error(f"RateLimiter cleanup task error: {e}")
+            logger.error("RateLimiter cleanup task error", extra={"error": str(e)})
     
     async def _cleanup_expired(self):
         """Remove keys that have expired based on the heap."""
@@ -198,7 +300,7 @@ class AWSClientManager:
             sts_client = boto3.client('sts', config=cls.BOTO3_CONFIG)
             response = sts_client.get_caller_identity()
             
-            logger.info(f"AWS credentials validated successfully. Account: {response.get('Account', 'Unknown')}")
+            logger.info("AWS credentials validated successfully", extra={"account": response.get('Account', 'Unknown')})
             cls._credentials_validated = True
             return True
             
@@ -209,10 +311,10 @@ class AWSClientManager:
             logger.error("AWS credentials are incomplete.")
             raise
         except ClientError as e:
-            logger.error(f"AWS credentials validation failed: {e}")
+            logger.error("AWS credentials validation failed", extra={"error": str(e)})
             raise
         except Exception as e:
-            logger.error(f"Unexpected error during AWS credential validation: {e}")
+            logger.error("Unexpected error during AWS credential validation", extra={"error": str(e)})
             raise
     
     @classmethod
@@ -247,11 +349,11 @@ class AWSClientManager:
             client = boto3.client(service_name, **client_kwargs)
             cls._clients[cache_key] = client
             
-            logger.info(f"Created AWS {service_name} client for region {region_name or 'default'}")
+            logger.info("Created AWS client", extra={"service": service_name, "region": region_name or 'default'})
             return client
             
         except Exception as e:
-            logger.error(f"Failed to create AWS {service_name} client: {e}")
+            logger.error("Failed to create AWS client", extra={"service": service_name, "error": str(e)})
             raise
     
     @classmethod
@@ -293,7 +395,7 @@ class AWSClientManager:
                 ]
                 
                 if error_code in non_retryable_errors:
-                    logger.error(f"Non-retryable AWS error: {error_code}")
+                    logger.error("Non-retryable AWS error", extra={"error_code": error_code})
                     raise
                 
                 # Retry on throttling and server errors
@@ -303,23 +405,39 @@ class AWSClientManager:
                     jitter = delay * 0.1 * (0.5 - asyncio.get_event_loop().time() % 1)
                     total_delay = delay + jitter
                     
-                    logger.warning(f"AWS API call failed (attempt {attempt + 1}/{max_retries}): {error_code}. Retrying in {total_delay:.2f}s")
+                    logger.warning("AWS API call failed, retrying", extra={
+                        "attempt": attempt + 1,
+                        "max_retries": max_retries,
+                        "error_code": error_code,
+                        "delay_seconds": round(total_delay, 2)
+                    })
                     await asyncio.sleep(total_delay)
                 else:
-                    logger.error(f"AWS API call failed after {max_retries} attempts: {error_code}")
+                    logger.error("AWS API call failed after max retries", extra={
+                        "max_retries": max_retries,
+                        "error_code": error_code
+                    })
                     raise
                     
             except BotoCoreError as e:
                 if attempt < max_retries - 1:
                     delay = min(base_delay * (2 ** attempt), max_delay)
-                    logger.warning(f"BotoCore error (attempt {attempt + 1}/{max_retries}): {e}. Retrying in {delay}s")
+                    logger.warning("BotoCore error, retrying", extra={
+                        "attempt": attempt + 1,
+                        "max_retries": max_retries,
+                        "error": str(e),
+                        "delay_seconds": delay
+                    })
                     await asyncio.sleep(delay)
                 else:
-                    logger.error(f"BotoCore error after {max_retries} attempts: {e}")
+                    logger.error("BotoCore error after max retries", extra={
+                        "max_retries": max_retries,
+                        "error": str(e)
+                    })
                     raise
                     
             except Exception as e:
-                logger.error(f"Unexpected error during AWS API call: {e}")
+                logger.error("Unexpected error during AWS API call", extra={"error": str(e)})
                 raise
 
 
@@ -458,16 +576,19 @@ class InputValidator:
         # SQL Injection
         for pattern in cls.SQL_INJECTION_PATTERNS:
             if pattern.search(value):
+                logger.warning("SQL injection pattern detected", extra={"field": field_name})
                 raise ValueError(f"{field_name} contains potentially malicious SQL patterns")
         
         # XSS
         for pattern in cls.XSS_PATTERNS:
             if pattern.search(value):
+                logger.warning("XSS pattern detected", extra={"field": field_name})
                 raise ValueError(f"{field_name} contains potentially malicious script patterns")
         
         # Command Injection
         for pattern in cls.COMMAND_INJECTION_PATTERNS:
             if pattern.search(value):
+                logger.warning("Command injection pattern detected", extra={"field": field_name})
                 raise ValueError(f"{field_name} contains potentially malicious command patterns")
     
     @classmethod
@@ -872,7 +993,7 @@ class SentimentService:
                     "Detail": json.dumps(alert), "EventBusName": EVENT_BUS_NAME,
                 }])
         except (ClientError, BotoCoreError) as e:
-            logger.error(f"Failed to persist sentiment results: {e}")
+            logger.error("Failed to persist sentiment results", extra={"error": str(e), "stream_id": stream_id})
 
     async def broadcast(self, stream_id: str, payload: Dict[str, Any]):
         dead = set()
@@ -937,13 +1058,49 @@ app.add_middleware(CORSMiddleware, allow_origins=os.getenv("ALLOWED_ORIGINS", "*
                    allow_methods=["*"], allow_headers=["*"])
 
 
-# Add rate limit headers to all responses
+# ==================== Correlation ID Middleware ====================
 @app.middleware("http")
-async def add_rate_limit_headers(request: Request, call_next):
-    response = await call_next(request)
+async def correlation_id_middleware(request: Request, call_next):
+    """Add correlation ID to request context and response headers."""
+    # Get or generate correlation ID
+    correlation_id = request.headers.get("x-correlation-id") or str(uuid4())
+    
+    # Set in context variable for logging
+    if _correlation_id_var:
+        token = _correlation_id_var.set(correlation_id)
+    else:
+        token = None
+    
+    # Add to request state for access in handlers
+    request.state.correlation_id = correlation_id
+    
+    start_time = time.time()
+    
+    try:
+        response = await call_next(request)
+    finally:
+        # Reset context variable
+        if _correlation_id_var and token:
+            _correlation_id_var.reset(token)
+    
+    # Add correlation ID to response headers
+    response.headers["X-Correlation-ID"] = correlation_id
+    
+    # Add rate limit headers if present
     if hasattr(request.state, "rate_limit_headers"):
         for k, v in request.state.rate_limit_headers.items():
             response.headers[k] = v
+    
+    # Log request completion
+    duration_ms = (time.time() - start_time) * 1000
+    logger.info("HTTP request completed", extra={
+        "method": request.method,
+        "path": request.url.path,
+        "status_code": response.status_code,
+        "duration_ms": round(duration_ms, 2),
+        "correlation_id": correlation_id,
+    })
+    
     return response
 
 
@@ -957,7 +1114,7 @@ async def startup_event():
         try:
             AWSClientManager.validate_credentials()
         except Exception as e:
-            logger.error(f"AWS credential validation failed on startup: {e}")
+            logger.error("AWS credential validation failed on startup", extra={"error": str(e)})
 
 
 @app.on_event("shutdown")
@@ -987,6 +1144,7 @@ async def ingest_messages(stream_id: str, body: TextIngestRequest, request: Requ
     except HTTPException:
         raise
     except (ValueError, RuntimeError) as e:
+        logger.error("Sentiment analysis failed", extra={"error": str(e), "stream_id": stream_id})
         raise HTTPException(status_code=502, detail=f"Sentiment analysis failed: {e}")
 
 

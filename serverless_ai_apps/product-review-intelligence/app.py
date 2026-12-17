@@ -1,9 +1,3 @@
-"""
-AI-Powered Product Review Intelligence Platform
-Serverless application that processes customer reviews, extracts insights,
-and generates executive summaries using Amazon Bedrock (Claude) and AWS services.
-"""
-
 import json
 import os
 import uuid
@@ -76,6 +70,7 @@ INSIGHTS_TABLE = os.environ.get("INSIGHTS_TABLE", CONFIG["dynamodb"]["insights_t
 REVIEWS_BUCKET = os.environ.get("REVIEWS_BUCKET", CONFIG["s3"]["reviews_bucket"])
 QUEUE_URL = os.environ.get("REVIEW_QUEUE_URL", "")
 DIGEST_EMAIL = os.environ.get("DIGEST_EMAIL", CONFIG["ses"].get("digest_email", ""))
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", CONFIG["ses"].get("sender_email", ""))
 
 
 # ── Bedrock helpers ───────────────────────────────────────────────────────────
@@ -220,6 +215,9 @@ def send_digest_email(product_name: str, summary: dict, recipient: str) -> None:
     if not recipient:
         logger.info("No digest email configured; skipping SES send")
         return
+    if not SENDER_EMAIL:
+        logger.warning("SENDER_EMAIL not configured; skipping SES send")
+        return
     subject = f"[Review Intelligence] Weekly digest – {product_name}"
     body_text = json.dumps(summary, indent=2)
     body_html = f"""<html><body>
@@ -235,7 +233,7 @@ def send_digest_email(product_name: str, summary: dict, recipient: str) -> None:
 </body></html>"""
 
     _ses_client().send_email(
-        Source=recipient,
+        Source=SENDER_EMAIL,
         Destination={"ToAddresses": [recipient]},
         Message={
             "Subject": {"Data": subject},
