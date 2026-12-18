@@ -12,10 +12,11 @@ from typing import List, Dict, Any, Optional, Tuple, Callable, TypeVar
 from dataclasses import dataclass, asdict
 from enum import Enum
 from functools import wraps
+from contextvars import ContextVar
 
 import boto3
 from botocore.exceptions import ClientError, BotoCoreError
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request, Response
 from pydantic import BaseModel, Field, ConfigDict
 from langchain_aws import BedrockEmbeddings
 from langchain_community.vectorstores import OpenSearchVectorSearch
@@ -24,11 +25,61 @@ from langchain_core.documents import Document
 from opensearchpy import OpenSearch, RequestsHttpConnection, AWSV4SignerAuth
 from opensearchpy.exceptions import OpenSearchException, ConnectionError as OSConnectionError
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+# Correlation ID context variable for request tracing
+correlation_id_var: ContextVar[str] = ContextVar('correlation_id', default='')
+
+
+class JSONFormatter(logging.Formatter):
+    """JSON log formatter with correlation ID support."""
+    
+    def format(self, record: logging.LogRecord) -> str:
+        log_data = {
+            'timestamp': datetime.utcnow().isoformat() + 'Z',
+            'level': record.levelname,
+            'logger': record.name,
+            'message': record.getMessage(),
+            'module': record.module,
+            'function': record.funcName,
+            'line': record.lineno,
+        }
+        
+        # Add correlation ID if available
+        correlation_id = correlation_id_var.get()
+        if correlation_id:
+            log_data['correlation_id'] = correlation_id
+        
+        # Add extra fields from record
+        for key, value in record.__dict__.items():
+            if key not in ('name', 'msg', 'args', 'created', 'filename', 'funcName',
+                          'levelname', 'levelno', 'lineno', 'module', 'msecs',
+                          'message', 'msg', 'name', 'pathname', 'process',
+                          'processName', 'relativeCreated', 'thread', 'threadName',
+                          'exc_info', 'exc_text', 'stack_info'):
+                log_data[key] = value
+        
+        # Add exception info if present
+        if record.exc_info:
+            log_data['exception'] = self.formatException(record.exc_info)
+        
+        return json.dumps(log_data, default=str)
+
+
+def setup_logging():
+    """Configure structured JSON logging."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(JSONFormatter())
+    
+    root_logger = logging.getLogger()
+    root_logger.handlers = [handler]
+    root_logger.setLevel(logging.INFO)
+    
+    # Reduce noise from third-party libraries
+    logging.getLogger('botocore').setLevel(logging.WARNING)
+    logging.getLogger('urllib3').setLevel(logging.WARNING)
+    logging.getLogger('opensearchpy').setLevel(logging.WARNING)
+
+
+setup_logging()
 logger = logging.getLogger(__name__)
 
 # Type variable for retry decorator
@@ -803,6 +854,52 @@ def _check_key(x_api_key: Optional[str]):
         raise HTTPException(status_code=500, detail="API key not configured")
     if not x_api_key or not secrets.compare_digest(x_api_key, API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+@app.middleware("http")
+async def correlation_id_middleware(request: Request, call_next):
+    """Middleware to generate and propagate correlation IDs for request tracing."""
+    # Extract or generate correlation ID
+    correlation_id = request.headers.get('X-Correlation-ID') or str(uuid.uuid4())
+    
+    # Set correlation ID in context variable for logging
+    token = correlation_id_var.set(correlation_id)
+    
+    # Add to request state for access in route handlers
+    request.state.correlation_id = correlation_id
+    
+    start_time = time.time()
+    
+    try:
+        response = await call_next(request)
+        # Add correlation ID to response headers
+        response.headers['X-Correlation-ID'] = correlation_id
+        # Log request completion
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info(
+            "Request completed",
+            extra={
+                'method': request.method,
+                'path': request.url.path,
+                'status_code': response.status_code,
+                'duration_ms': round(duration_ms, 2),
+            }
+        )
+        return response
+    except Exception as e:
+        duration_ms = (time.time() - start_time) * 1000
+        logger.error(
+            "Request failed",
+            extra={
+                'method': request.method,
+                'path': request.url.path,
+                'duration_ms': round(duration_ms, 2),
+                'error': str(e),
+            }
+        )
+        raise
+    finally:
+        correlation_id_var.reset(token)
 
 
 @app.get('/health')
