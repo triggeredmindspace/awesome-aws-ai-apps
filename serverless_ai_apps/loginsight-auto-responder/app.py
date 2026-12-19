@@ -4,10 +4,13 @@ import logging
 import base64
 import uuid
 import time
+import re
+import gzip
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import boto3
+import certifi
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from opensearchpy import OpenSearch, RequestsHttpConnection, exceptions as os_exceptions
@@ -30,6 +33,12 @@ METRICS_NAMESPACE = os.getenv("METRICS_NAMESPACE", "LoginsightAutoResponder")
 # Dead letter queue for failed log events
 DLQ_QUEUE_URL = os.getenv("DLQ_QUEUE_URL")            # optional SQS queue URL for failed events
 DLQ_MAX_RETRIES = int(os.getenv("DLQ_MAX_RETRIES", "3"))
+
+# LLM input sanitization limits
+MAX_LOG_SAMPLE_LENGTH = int(os.getenv("MAX_LOG_SAMPLE_LENGTH", "4000"))
+# Batch processing configuration
+BATCH_MAX_LINES = int(os.getenv("BATCH_MAX_LINES", "50"))
+BATCH_MAX_CHARS = int(os.getenv("BATCH_MAX_CHARS", str(MAX_LOG_SAMPLE_LENGTH)))
 
 # ----------------------------------------------------------------------
 # Structured JSON logging with correlation ID support
@@ -222,6 +231,7 @@ def _create_opensearch_client() -> OpenSearch:
         http_auth=awsauth,
         use_ssl=True,
         verify_certs=True,
+        ca_certs=certifi.where(),
         connection_class=RequestsHttpConnection,
         timeout=30,
         max_retries=3,
@@ -269,6 +279,55 @@ INCIDENT_SUMMARY_PROMPT = PromptTemplate(
 
 anomaly_chain = LLMChain(llm=bedrock_llm, prompt=ANOMALY_DETECTION_PROMPT)
 summary_chain = LLMChain(llm=bedrock_llm, prompt=INCIDENT_SUMMARY_PROMPT)
+
+# ----------------------------------------------------------------------
+# Input sanitization for LLM prompts
+# ----------------------------------------------------------------------
+def _sanitize_log_sample(log_sample: str) -> str:
+    """
+    Sanitize log sample to prevent prompt injection attacks.
+    
+    - Limits length to prevent token exhaustion
+    - Escapes curly braces to prevent template manipulation
+    - Removes potential prompt injection patterns
+    - Strips control characters
+    """
+    if not log_sample:
+        return ""
+    
+    # Limit length
+    if len(log_sample) > MAX_LOG_SAMPLE_LENGTH:
+        log_sample = log_sample[:MAX_LOG_SAMPLE_LENGTH] + "... [truncated]"
+        logger.debug("Log sample truncated", extra={"original_length": len(log_sample), "max_length": MAX_LOG_SAMPLE_LENGTH})
+    
+    # Escape curly braces to prevent template injection
+    log_sample = log_sample.replace("{", "{{").replace("}", "}}")
+    
+    # Remove potential prompt injection patterns (case-insensitive)
+    injection_patterns = [
+        r"(?i)ignore\s+previous\s+instructions",
+        r"(?i)disregard\s+.*\s+instructions",
+        r"(?i)system\s*:\s*",
+        r"(?i)assistant\s*:\s*",
+        r"(?i)human\s*:\s*",
+        r"(?i)user\s*:\s*",
+        r"(?i)<\|.*?\|>",
+        r"(?i)\[INST\].*?\[/INST\]",
+        r"(?i)###\s*(instruction|system|user|assistant)",
+        r"(?i)prompt\s*injection",
+        r"(?i)you\s+are\s+now\s+",
+        r"(?i)act\s+as\s+",
+        r"(?i)pretend\s+to\s+be\s+",
+    ]
+    
+    for pattern in injection_patterns:
+        log_sample = re.sub(pattern, "[REDACTED]", log_sample)
+    
+    # Strip control characters except newlines and tabs
+    log_sample = "".join(char for char in log_sample if char == "\n" or char == "\t" or ord(char) >= 32)
+    
+    return log_sample
+
 
 # ----------------------------------------------------------------------
 # Helper functions
@@ -362,7 +421,7 @@ def _send_to_dlq(event: Dict[str, Any], error: str, retry_count: int = 0) -> boo
                     "DataType": "Number"
                 },
                 "ErrorType": {
-                    "StringValue": error.split(":")[0] if ":" in error else "UnknownError",
+                    "StringValue": (error.split(':', 1)[0] if ':' in error else 'UnknownError')[:256],
                     "DataType": "String"
                 }
             }
@@ -379,14 +438,36 @@ def _send_to_dlq(event: Dict[str, Any], error: str, retry_count: int = 0) -> boo
         return False
 
 
+def _batch_messages(messages: List[str], max_batch_size: int = BATCH_MAX_LINES, max_chars: int = BATCH_MAX_CHARS) -> List[List[str]]:
+    """Batch messages by count and total character length."""
+    batches = []
+    current_batch = []
+    current_chars = 0
+    for msg in messages:
+        msg_len = len(msg)
+        # If adding this message would exceed limits, start a new batch
+        if current_batch and (len(current_batch) >= max_batch_size or current_chars + msg_len > max_chars):
+            batches.append(current_batch)
+            current_batch = []
+            current_chars = 0
+        current_batch.append(msg)
+        current_chars += msg_len
+    if current_batch:
+        batches.append(current_batch)
+    return batches
+
+
 # ----------------------------------------------------------------------
 # Core processing logic with metrics
 # ----------------------------------------------------------------------
 def detect_anomaly(log_sample: str) -> Optional[Dict[str, Any]]:
     """Run anomaly detection on a log sample using Bedrock."""
+    # Sanitize input to prevent prompt injection
+    sanitized_sample = _sanitize_log_sample(log_sample)
+    
     start_time = time.time()
     try:
-        response = anomaly_chain.run(log_sample=log_sample)
+        response = anomaly_chain.run(log_sample=sanitized_sample)
         result = _parse_json_response(response)
         duration_ms = (time.time() - start_time) * 1000
         
@@ -410,9 +491,13 @@ def detect_anomaly(log_sample: str) -> Optional[Dict[str, Any]]:
 
 def generate_incident_summary(log_sample: str, reason: str) -> Optional[Dict[str, Any]]:
     """Generate an incident summary using Bedrock."""
+    # Sanitize both inputs
+    sanitized_sample = _sanitize_log_sample(log_sample)
+    sanitized_reason = _sanitize_log_sample(reason)
+    
     start_time = time.time()
     try:
-        response = summary_chain.run(log_sample=log_sample, anomaly_reason=reason)
+        response = summary_chain.run(log_sample=sanitized_sample, anomaly_reason=sanitized_reason)
         summary = _parse_json_response(response)
         duration_ms = (time.time() - start_time) * 1000
         
@@ -433,6 +518,43 @@ def generate_incident_summary(log_sample: str, reason: str) -> Optional[Dict[str
         return None
 
 
+def process_log_batch(messages: List[str], source: str) -> None:
+    """Process a batch of log messages."""
+    if not messages:
+        return
+    # Concatenate messages with newline
+    log_sample = "\n".join(messages)
+    logger.debug("Processing log batch", extra={"source": source, "batch_size": len(messages), "sample_length": len(log_sample)})
+    emit_metric("LogBatchProcessed", dimensions={"Source": source}, value=len(messages))
+    emit_metric("LogMessageProcessed", dimensions={"Source": source}, value=len(messages))
+    
+    anomaly = detect_anomaly(log_sample)
+    if not anomaly:
+        return
+
+    summary = generate_incident_summary(log_sample, anomaly.get("reason", ""))
+    if not summary:
+        return
+
+    incident_id = _generate_incident_id()
+    incident_doc = {
+        "id": incident_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "source": source,
+        "log_sample": log_sample,
+        "anomaly_reason": anomaly.get("reason"),
+        "title": summary.get("title"),
+        "description": summary.get("description"),
+        "severity": summary.get("severity", "medium"),
+        "remediation": summary.get("remediation"),
+    }
+
+    _store_incident(incident_doc)
+    _notify_incident(incident_doc)
+    
+    emit_metric("IncidentCreated", dimensions={"Severity": incident_doc.get("severity", "medium"), "Source": source})
+
+
 def process_log_event(event: Dict[str, Any]) -> None:
     """
     Entry point for a single log event (CloudWatch Logs subscription or S3 object creation).
@@ -451,15 +573,17 @@ def process_log_event(event: Dict[str, Any]) -> None:
         # Determine source
         if "awslogs" in event:
             # CloudWatch Logs subscription
-            payload = base64.b64decode(event["awslogs"]["data"])
+            payload = gzip.decompress(base64.b64decode(event["awslogs"]["data"]))
             logs_data = json.loads(payload)
             log_events = logs_data.get("logEvents", [])
             logger.info("Processing CloudWatch Logs batch", extra={"log_count": len(log_events)})
             emit_metric("CloudWatchLogBatchReceived", value=len(log_events))
             
-            for le in log_events:
-                message = le.get("message", "")
-                _handle_log_message(message, source="cloudwatch")
+            # Extract messages and batch them
+            messages = [le.get("message", "") for le in log_events if le.get("message", "").strip()]
+            batches = _batch_messages(messages)
+            for batch in batches:
+                process_log_batch(batch, source="cloudwatch")
                 
         elif "Records" in event and isinstance(event["Records"], list):
             # S3 event
@@ -486,57 +610,31 @@ def process_log_event(event: Dict[str, Any]) -> None:
         emit_metric("LogEventProcessingLatency", value=duration_ms, unit="Milliseconds")
 
 
-def _handle_log_message(message: str, source: str) -> None:
-    """Process a single log line."""
-    if not message or not message.strip():
-        return
-        
-    logger.debug("Processing log message", extra={"source": source, "message_preview": message[:200]})
-    emit_metric("LogMessageProcessed", dimensions={"Source": source})
-    
-    anomaly = detect_anomaly(message)
-    if not anomaly:
-        return
-
-    summary = generate_incident_summary(message, anomaly.get("reason", ""))
-    if not summary:
-        return
-
-    incident_id = _generate_incident_id()
-    incident_doc = {
-        "id": incident_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "source": source,
-        "log_sample": message,
-        "anomaly_reason": anomaly.get("reason"),
-        "title": summary.get("title"),
-        "description": summary.get("description"),
-        "severity": summary.get("severity", "medium"),
-        "remediation": summary.get("remediation"),
-    }
-
-    _store_incident(incident_doc)
-    _notify_incident(incident_doc)
-    
-    emit_metric("IncidentCreated", dimensions={"Severity": incident_doc.get("severity", "medium"), "Source": source})
-
-
 def _process_s3_object(bucket: str, key: str) -> None:
-    """Download and process a log file from S3."""
+    """Download and process a log file from S3 using streaming to avoid OOM."""
     start_time = time.time()
     source = f"s3://{bucket}/{key}"
+    line_count = 0
+    batch = []
     
     try:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
-        body = obj["Body"].read().decode("utf-8")
-        lines = [line for line in body.splitlines() if line.strip()]
+        # Stream the object line by line
+        for line_bytes in obj["Body"].iter_lines():
+            line = line_bytes.decode("utf-8")
+            if line.strip():
+                batch.append(line)
+                line_count += 1
+                if len(batch) >= BATCH_MAX_LINES:
+                    process_log_batch(batch, source=source)
+                    batch = []
+        # Process remaining batch
+        if batch:
+            process_log_batch(batch, source=source)
         
-        logger.info("Processing S3 object", extra={"bucket": bucket, "key": key, "line_count": len(lines)})
-        emit_metric("S3ObjectProcessed", dimensions={"Bucket": bucket}, value=len(lines))
+        logger.info("Processing S3 object completed", extra={"bucket": bucket, "key": key, "line_count": line_count})
+        emit_metric("S3ObjectProcessed", dimensions={"Bucket": bucket}, value=line_count)
         
-        for line in lines:
-            _handle_log_message(line, source=source)
-            
     except (BotoCoreError, ClientError) as exc:
         duration_ms = (time.time() - start_time) * 1000
         logger.error("Failed to read S3 object", extra={"bucket": bucket, "key": key, "error": str(exc), "duration_ms": duration_ms})

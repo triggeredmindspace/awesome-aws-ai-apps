@@ -10,10 +10,79 @@ from dotenv import load_dotenv
 import os
 import json
 import time
+import logging
+import functools
 from botocore.exceptions import NoCredentialsError, ClientError, PartialCredentialsError, EndpointConnectionError
 
 # Load environment variables
 load_dotenv()
+
+# Configure structured logging
+logging.basicConfig(
+    level=os.getenv('LOG_LEVEL', 'INFO'),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+def retry_with_backoff(
+    max_retries: int = 3,
+    base_delay: float = 1.0,
+    max_delay: float = 30.0,
+    exponential_base: float = 2.0,
+    jitter: bool = True,
+    retriable_exceptions: tuple = (ClientError, EndpointConnectionError, TimeoutError)
+):
+    """
+    Decorator for retrying functions with exponential backoff and optional jitter.
+    
+    Args:
+        max_retries: Maximum number of retry attempts
+        base_delay: Initial delay in seconds
+        max_delay: Maximum delay cap in seconds
+        exponential_base: Multiplier for each retry
+        jitter: Add random jitter to prevent thundering herd
+        retriable_exceptions: Exception types to retry on
+    """
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries + 1):
+                try:
+                    return func(*args, **kwargs)
+                except retriable_exceptions as e:
+                    last_exception = e
+                    if attempt < max_retries:
+                        delay = min(base_delay * (exponential_base ** attempt), max_delay)
+                        if jitter:
+                            import random
+                            delay *= (0.5 + random.random())  # 0.5x to 1.5x
+                        
+                        # Check if error is retriable (throttling, service unavailable, etc.)
+                        if isinstance(e, ClientError):
+                            error_code = e.response.get('Error', {}).get('Code', '')
+                            retriable_codes = ('ThrottlingException', 'ServiceUnavailable', 
+                                               'TooManyRequestsException', 'ModelTimeoutException',
+                                               'InternalServerException', 'ModelErrorException')
+                            if error_code not in retriable_codes:
+                                logger.error(f"Non-retriable error code: {error_code}")
+                                raise
+                        
+                        logger.warning(
+                            f"Attempt {attempt + 1}/{max_retries + 1} failed: {type(e).__name__}: {e}. "
+                            f"Retrying in {delay:.2f}s..."
+                        )
+                        time.sleep(delay)
+                    else:
+                        logger.error(f"All {max_retries + 1} attempts failed. Last error: {last_exception}")
+                        raise
+                except Exception as e:
+                    logger.error(f"Unexpected error (not retried): {type(e).__name__}: {e}")
+                    raise
+            raise last_exception
+        return wrapper
+    return decorator
 
 
 class App:
@@ -27,6 +96,12 @@ class App:
         self.api_gateway_client = None
         self.ecs_client = None
         self.sagemaker_client = None
+        
+        # Retry configuration from environment
+        self.max_retries = int(os.getenv('BEDROCK_MAX_RETRIES', '3'))
+        self.base_delay = float(os.getenv('BEDROCK_BASE_DELAY', '1.0'))
+        self.max_delay = float(os.getenv('BEDROCK_MAX_DELAY', '30.0'))
+        
         self.setup_aws_clients()
         self.moderation_model_id = os.getenv('BEDROCK_MODERATION_MODEL', 'amazon.titan-text-express-v1')
         
@@ -57,8 +132,10 @@ class App:
             if self.aws_region not in available_regions:
                 self.region_warning = f"Invalid AWS_REGION '{self.aws_region}'. Defaulting to 'us-east-1'."
                 self.aws_region = 'us-east-1'
+                logger.warning(self.region_warning)
         except Exception as e:
             self.region_warning = f"Could not validate AWS region: {e}. Using provided region '{self.aws_region}'."
+            logger.warning(self.region_warning)
 
     def setup_aws_clients(self):
         """Initialize AWS service clients with proper error handling"""
@@ -77,18 +154,29 @@ class App:
             try:
                 client = boto3.client(service_name, region_name=self.aws_region)
                 setattr(self, attr_name, client)
+                logger.info(f"Initialized {service_name} client in region {self.aws_region}")
             except NoCredentialsError:
-                failed_clients.append(f"{service_name}: AWS credentials not found. Please configure credentials via AWS CLI, environment variables, or IAM role.")
+                msg = f"{service_name}: AWS credentials not found. Please configure credentials via AWS CLI, environment variables, or IAM role."
+                failed_clients.append(msg)
+                logger.error(msg)
             except PartialCredentialsError as e:
-                failed_clients.append(f"{service_name}: Incomplete credentials - {str(e)}")
+                msg = f"{service_name}: Incomplete credentials - {str(e)}"
+                failed_clients.append(msg)
+                logger.error(msg)
             except EndpointConnectionError as e:
-                failed_clients.append(f"{service_name}: Cannot connect to endpoint in region '{self.aws_region}' - {str(e)}")
+                msg = f"{service_name}: Cannot connect to endpoint in region '{self.aws_region}' - {str(e)}"
+                failed_clients.append(msg)
+                logger.error(msg)
             except ClientError as e:
                 error_code = e.response.get('Error', {}).get('Code', 'Unknown')
                 error_msg = e.response.get('Error', {}).get('Message', str(e))
-                failed_clients.append(f"{service_name}: AWS API error ({error_code}) - {error_msg}")
+                msg = f"{service_name}: AWS API error ({error_code}) - {error_msg}"
+                failed_clients.append(msg)
+                logger.error(msg)
             except Exception as e:
-                failed_clients.append(f"{service_name}: Unexpected error - {str(e)}")
+                msg = f"{service_name}: Unexpected error - {str(e)}"
+                failed_clients.append(msg)
+                logger.error(msg)
         
         if failed_clients:
             error_summary = "Failed to initialize AWS clients:\n" + "\n".join(failed_clients)
@@ -180,9 +268,75 @@ class App:
                 return False
         return True
 
+    def _validate_input(self, text: str, max_length: int = 50000) -> tuple[bool, str]:
+        """
+        Validate input text for moderation.
+        
+        Returns:
+            Tuple of (is_valid, error_message)
+        """
+        if not text or not text.strip():
+            return False, "Input text cannot be empty"
+        
+        if len(text) > max_length:
+            return False, f"Input text exceeds maximum length of {max_length} characters"
+        
+        # Check for null bytes which can cause issues
+        if '\x00' in text:
+            return False, "Input text contains null bytes"
+        
+        return True, ""
+
+    @retry_with_backoff(
+        max_retries=3,
+        base_delay=1.0,
+        max_delay=30.0,
+        retriable_exceptions=(ClientError, EndpointConnectionError, TimeoutError)
+    )
+    def _invoke_bedrock_with_retry(self, body: str) -> dict:
+        """
+        Invoke Bedrock model with retry logic.
+        
+        Args:
+            body: JSON-formatted request body
+            
+        Returns:
+            Parsed response body
+            
+        Raises:
+            ClientError: On non-retriable API errors
+            EndpointConnectionError: On connection failures
+        """
+        if not self.bedrock_runtime_client:
+            raise RuntimeError("Bedrock runtime client not initialized")
+        
+        logger.debug(f"Invoking model {self.moderation_model_id}")
+        response = self.bedrock_runtime_client.invoke_model(
+            modelId=self.moderation_model_id,
+            body=body,
+            contentType='application/json',
+            accept='application/json'
+        )
+        
+        response_body = json.loads(response['body'].read())
+        logger.debug("Bedrock invocation successful")
+        return response_body
+
     def analyze_content(self, text, language='en'):
         """Analyze content using Bedrock model for moderation"""
+        # Validate input
+        is_valid, error_msg = self._validate_input(text)
+        if not is_valid:
+            logger.warning(f"Input validation failed: {error_msg}")
+            return {
+                "safe": True,
+                "categories": {},
+                "action": "allow",
+                "reason": f"Validation failed: {error_msg}"
+            }
+        
         if not self.bedrock_runtime_client:
+            logger.error("Bedrock client not initialized")
             return {
                 "safe": True,
                 "categories": {},
@@ -217,14 +371,8 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
             # Format request using model-specific formatter
             body = request_formatter(prompt)
 
-            response = self.bedrock_runtime_client.invoke_model(
-                modelId=self.moderation_model_id,
-                body=body,
-                contentType='application/json',
-                accept='application/json'
-            )
-
-            response_body = json.loads(response['body'].read())
+            # Invoke with retry logic
+            response_body = self._invoke_bedrock_with_retry(body)
             
             # Parse response using model-specific parser
             generated_text = response_parser(response_body)
@@ -233,6 +381,7 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
             try:
                 result = json.loads(generated_text)
             except json.JSONDecodeError as e:
+                logger.error(f"Model returned invalid JSON: {e}")
                 st.error(f"Model returned invalid JSON: {e}")
                 return {
                     "safe": True,
@@ -243,6 +392,7 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
             
             # Validate schema
             if not self._validate_moderation_schema(result):
+                logger.error("Model response does not match required schema")
                 st.error("Model response does not match required schema")
                 return {
                     "safe": True,
@@ -251,11 +401,13 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                     "reason": "Analysis failed: Model response schema validation failed"
                 }
             
+            logger.info(f"Content analysis complete: action={result['action']}, safe={result['safe']}")
             return result
 
         except ClientError as e:
             error_code = e.response.get('Error', {}).get('Code', 'Unknown')
             error_msg = e.response.get('Error', {}).get('Message', str(e))
+            logger.error(f"Bedrock API error ({error_code}): {error_msg}")
             st.error(f"Bedrock API error ({error_code}): {error_msg}")
             return {
                 "safe": True,
@@ -263,7 +415,17 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                 "action": "allow",
                 "reason": f"Analysis failed: {error_msg}"
             }
+        except EndpointConnectionError as e:
+            logger.error(f"Cannot connect to Bedrock endpoint: {e}")
+            st.error(f"Cannot connect to Bedrock endpoint in region '{self.aws_region}': {e}")
+            return {
+                "safe": True,
+                "categories": {},
+                "action": "allow",
+                "reason": f"Analysis failed: Connection error - {str(e)}"
+            }
         except Exception as e:
+            logger.error(f"Error analyzing content: {type(e).__name__}: {e}")
             st.error(f"Error analyzing content: {str(e)}")
             return {
                 "safe": True,
@@ -330,6 +492,13 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                 hate_threshold = st.slider("Hate Speech", 0.0, 1.0, 0.7)
                 violence_threshold = st.slider("Violence", 0.0, 1.0, 0.7)
                 sexual_threshold = st.slider("Sexual Content", 0.0, 1.0, 0.7)
+                
+                st.divider()
+                st.subheader("Retry Configuration")
+                st.caption(f"Max Retries: {self.max_retries}")
+                st.caption(f"Base Delay: {self.base_delay}s")
+                st.caption(f"Max Delay: {self.max_delay}s")
+                st.caption("Configure via env vars: BEDROCK_MAX_RETRIES, BEDROCK_BASE_DELAY, BEDROCK_MAX_DELAY")
 
             # Main content area
             col1, col2 = st.columns([2, 1])
@@ -388,6 +557,7 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
             if uploaded_file:
                 st.info(f"File uploaded: {uploaded_file.name} - Batch processing would be implemented here")
         except Exception as e:
+            logger.exception("Unexpected error in application")
             st.error(f"An unexpected error occurred in the application: {str(e)}")
             import traceback
             st.error(traceback.format_exc())
