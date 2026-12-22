@@ -12,6 +12,7 @@ import json
 import time
 import logging
 import functools
+import hashlib
 from botocore.exceptions import NoCredentialsError, ClientError, PartialCredentialsError, EndpointConnectionError
 
 # Load environment variables
@@ -85,6 +86,99 @@ def retry_with_backoff(
     return decorator
 
 
+class ContentCache:
+    """Thread-safe in-memory cache for content moderation results using SHA-256 content hashing."""
+    
+    def __init__(self, max_size: int = 1000, ttl_seconds: int = 3600):
+        """
+        Initialize cache.
+        
+        Args:
+            max_size: Maximum number of entries to store
+            ttl_seconds: Time-to-live for cache entries in seconds
+        """
+        self._cache: dict[str, tuple[dict, float]] = {}  # hash -> (result, timestamp)
+        self._max_size = max_size
+        self._ttl_seconds = ttl_seconds
+        self._hits = 0
+        self._misses = 0
+    
+    def _compute_hash(self, text: str, model_id: str, language: str) -> str:
+        """Compute SHA-256 hash of content + model + language for cache key."""
+        content = f"{model_id}|{language}|{text}"
+        return hashlib.sha256(content.encode('utf-8')).hexdigest()
+    
+    def _evict_expired(self):
+        """Remove expired entries."""
+        now = time.time()
+        expired_keys = [
+            k for k, (_, ts) in self._cache.items() 
+            if now - ts > self._ttl_seconds
+        ]
+        for k in expired_keys:
+            del self._cache[k]
+    
+    def _evict_lru(self):
+        """Evict oldest entries if cache exceeds max size."""
+        if len(self._cache) >= self._max_size:
+            # Remove oldest 10% of entries
+            sorted_items = sorted(self._cache.items(), key=lambda x: x[1][1])
+            evict_count = max(1, self._max_size // 10)
+            for k, _ in sorted_items[:evict_count]:
+                del self._cache[k]
+    
+    def get(self, text: str, model_id: str, language: str) -> dict | None:
+        """
+        Get cached result if available and not expired.
+        
+        Returns:
+            Cached result dict or None if not found/expired
+        """
+        self._evict_expired()
+        key = self._compute_hash(text, model_id, language)
+        entry = self._cache.get(key)
+        
+        if entry:
+            result, timestamp = entry
+            if time.time() - timestamp <= self._ttl_seconds:
+                self._hits += 1
+                logger.debug(f"Cache hit for content hash {key[:16]}...")
+                return result
+            else:
+                del self._cache[key]
+        
+        self._misses += 1
+        return None
+    
+    def set(self, text: str, model_id: str, language: str, result: dict):
+        """Store result in cache."""
+        self._evict_expired()
+        self._evict_lru()
+        key = self._compute_hash(text, model_id, language)
+        self._cache[key] = (result, time.time())
+        logger.debug(f"Cached result for content hash {key[:16]}...")
+    
+    def get_stats(self) -> dict:
+        """Get cache statistics."""
+        total = self._hits + self._misses
+        hit_rate = self._hits / total if total > 0 else 0
+        return {
+            "size": len(self._cache),
+            "max_size": self._max_size,
+            "hits": self._hits,
+            "misses": self._misses,
+            "hit_rate": hit_rate,
+            "ttl_seconds": self._ttl_seconds
+        }
+    
+    def clear(self):
+        """Clear all cache entries."""
+        self._cache.clear()
+        self._hits = 0
+        self._misses = 0
+        logger.info("Content cache cleared")
+
+
 class App:
     def __init__(self):
         self.aws_region = os.getenv('AWS_REGION', 'us-east-1')
@@ -101,6 +195,11 @@ class App:
         self.max_retries = int(os.getenv('BEDROCK_MAX_RETRIES', '3'))
         self.base_delay = float(os.getenv('BEDROCK_BASE_DELAY', '1.0'))
         self.max_delay = float(os.getenv('BEDROCK_MAX_DELAY', '30.0'))
+        
+        # Cache configuration from environment
+        cache_max_size = int(os.getenv('CACHE_MAX_SIZE', '1000'))
+        cache_ttl = int(os.getenv('CACHE_TTL_SECONDS', '3600'))
+        self.content_cache = ContentCache(max_size=cache_max_size, ttl_seconds=cache_ttl)
         
         self.setup_aws_clients()
         self.moderation_model_id = os.getenv('BEDROCK_MODERATION_MODEL', 'amazon.titan-text-express-v1')
@@ -323,7 +422,7 @@ class App:
         return response_body
 
     def analyze_content(self, text, language='en'):
-        """Analyze content using Bedrock model for moderation"""
+        """Analyze content using Bedrock model for moderation with caching"""
         # Validate input
         is_valid, error_msg = self._validate_input(text)
         if not is_valid:
@@ -343,6 +442,15 @@ class App:
                 "action": "allow",
                 "reason": "Bedrock client not initialized - check AWS credentials"
             }
+        
+        # Check cache first
+        cached_result = self.content_cache.get(text, self.moderation_model_id, language)
+        if cached_result is not None:
+            logger.info(f"Cache hit - returning cached result for content (hash: {hashlib.sha256(f'{self.moderation_model_id}|{language}|{text}'.encode()).hexdigest()[:16]}...)")
+            # Add cache indicator to result
+            cached_result = cached_result.copy()
+            cached_result["_cached"] = True
+            return cached_result
             
         try:
             # Use JSON serialization to safely escape user input and prevent prompt injection
@@ -401,6 +509,9 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                     "reason": "Analysis failed: Model response schema validation failed"
                 }
             
+            # Cache the result
+            self.content_cache.set(text, self.moderation_model_id, language, result)
+            
             logger.info(f"Content analysis complete: action={result['action']}, safe={result['safe']}")
             return result
 
@@ -436,6 +547,10 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
 
     def display_results(self, result, text):
         """Display moderation results in UI"""
+        # Show cache indicator if present
+        if result.get("_cached"):
+            st.info("⚡ Result served from cache")
+        
         if result["safe"]:
             st.success("✅ Content Approved")
         else:
@@ -486,6 +601,9 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                 selected_model = st.selectbox("Moderation Model", model_options, index=0)
                 if selected_model != self.moderation_model_id:
                     self.moderation_model_id = selected_model
+                    # Clear cache when model changes since results are model-specific
+                    self.content_cache.clear()
+                    logger.info(f"Model changed to {selected_model}, cache cleared")
                 
                 st.divider()
                 st.subheader("Moderation Thresholds")
@@ -499,6 +617,19 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                 st.caption(f"Base Delay: {self.base_delay}s")
                 st.caption(f"Max Delay: {self.max_delay}s")
                 st.caption("Configure via env vars: BEDROCK_MAX_RETRIES, BEDROCK_BASE_DELAY, BEDROCK_MAX_DELAY")
+                
+                st.divider()
+                st.subheader("Cache Configuration")
+                cache_stats = self.content_cache.get_stats()
+                st.caption(f"Cache Size: {cache_stats['size']}/{cache_stats['max_size']}")
+                st.caption(f"Hit Rate: {cache_stats['hit_rate']:.1%} ({cache_stats['hits']} hits, {cache_stats['misses']} misses)")
+                st.caption(f"TTL: {cache_stats['ttl_seconds']}s")
+                st.caption("Configure via env vars: CACHE_MAX_SIZE, CACHE_TTL_SECONDS")
+                
+                if st.button("Clear Cache", use_container_width=True):
+                    self.content_cache.clear()
+                    st.success("Cache cleared!")
+                    st.rerun()
 
             # Main content area
             col1, col2 = st.columns([2, 1])
@@ -519,7 +650,9 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                         result = self.analyze_content(text_input, language)
                         elapsed = time.time() - start_time
                         
-                    st.success(f"Analysis completed in {elapsed:.2f} seconds")
+                    # Show cache indicator in timing
+                    cache_indicator = " (cached)" if result.get("_cached") else ""
+                    st.success(f"Analysis completed in {elapsed:.2f} seconds{cache_indicator}")
                     self.display_results(result, text_input)
                     
                 elif analyze_btn and not text_input:
