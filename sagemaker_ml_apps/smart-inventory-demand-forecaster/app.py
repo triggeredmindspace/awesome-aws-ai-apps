@@ -7,6 +7,9 @@ from decimal import Decimal
 from enum import Enum
 import re
 from functools import lru_cache
+import hashlib
+import threading
+import time
 
 import boto3
 from botocore.config import Config
@@ -37,6 +40,10 @@ API_GATEWAY_URL = os.getenv('API_GATEWAY_URL', '')
 EVENTBRIDGE_BUS_NAME = os.getenv('EVENTBRIDGE_BUS_NAME', 'inventory-events')
 CLOUDWATCH_NAMESPACE = os.getenv('CLOUDWATCH_NAMESPACE', 'InventoryForecaster')
 ALLOWED_ORIGINS = os.getenv('ALLOWED_ORIGINS', '').split(',') if os.getenv('ALLOWED_ORIGINS') else []
+
+# Forecast cache configuration
+FORECAST_CACHE_TTL_SECONDS = int(os.getenv('FORECAST_CACHE_TTL_SECONDS', '3600'))  # 1 hour default
+FORECAST_CACHE_MAX_SIZE = int(os.getenv('FORECAST_CACHE_MAX_SIZE', '500'))
 
 # Boto3 configuration with connection pooling and retries
 BOTO3_CONFIG = Config(
@@ -84,6 +91,109 @@ def get_cloudwatch_client():
 
 def get_secretsmanager_client():
     return _boto3_session.client('secretsmanager', region_name=AWS_REGION, config=BOTO3_CONFIG)
+
+
+# ==================== Forecast Cache ====================
+class ForecastCache:
+    """Thread-safe in-memory cache for forecast results with TTL and size limits."""
+    
+    def __init__(self, ttl_seconds: int = 3600, max_size: int = 500):
+        self._cache: Dict[str, Tuple[Any, float]] = {}  # key -> (value, expiry_timestamp)
+        self._ttl = ttl_seconds
+        self._max_size = max_size
+        self._lock = threading.RLock()
+        self._hits = 0
+        self._misses = 0
+    
+    def _make_key(self, product_id: str, warehouse_id: str, horizon: int, 
+                  data_hash: str, method: str) -> str:
+        """Create a cache key from forecast parameters and data fingerprint."""
+        raw = f"{product_id}|{warehouse_id}|{horizon}|{data_hash}|{method}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+    
+    def _compute_data_hash(self, df: pd.DataFrame) -> str:
+        """Compute a hash of the historical data to detect changes."""
+        if df.empty:
+            return "empty"
+        # Use last date, row count, and demand sum as a lightweight fingerprint
+        last_date = df['date'].max()
+        row_count = len(df)
+        demand_sum = df['demand'].sum()
+        raw = f"{last_date.isoformat()}|{row_count}|{demand_sum:.2f}"
+        return hashlib.md5(raw.encode()).hexdigest()[:16]
+    
+    def get(self, product_id: str, warehouse_id: str, horizon: int, 
+            df: pd.DataFrame, method: str) -> Optional[pd.DataFrame]:
+        """Retrieve cached forecast if valid."""
+        data_hash = self._compute_data_hash(df)
+        key = self._make_key(product_id, warehouse_id, horizon, data_hash, method)
+        
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            
+            value, expiry = entry
+            if time.time() > expiry:
+                del self._cache[key]
+                self._misses += 1
+                return None
+            
+            self._hits += 1
+            logger.info(f"Forecast cache hit for {product_id}/{warehouse_id} (method={method})")
+            return value.copy()  # Return copy to prevent mutation
+    
+    def set(self, product_id: str, warehouse_id: str, horizon: int,
+            df: pd.DataFrame, method: str, forecast: pd.DataFrame) -> None:
+        """Store forecast in cache."""
+        data_hash = self._compute_data_hash(df)
+        key = self._make_key(product_id, warehouse_id, horizon, data_hash, method)
+        
+        with self._lock:
+            # Evict expired entries if cache is full
+            if len(self._cache) >= self._max_size:
+                self._evict_expired()
+                # If still full, remove oldest entry
+                if len(self._cache) >= self._max_size:
+                    oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][1])
+                    del self._cache[oldest_key]
+            
+            expiry = time.time() + self._ttl
+            self._cache[key] = (forecast.copy(), expiry)
+            logger.info(f"Forecast cached for {product_id}/{warehouse_id} (method={method}, ttl={self._ttl}s)")
+    
+    def _evict_expired(self) -> None:
+        """Remove all expired entries."""
+        now = time.time()
+        expired_keys = [k for k, (_, exp) in self._cache.items() if exp <= now]
+        for k in expired_keys:
+            del self._cache[k]
+    
+    def get_stats(self) -> Dict[str, Any]:
+        """Return cache statistics."""
+        with self._lock:
+            total = self._hits + self._misses
+            hit_rate = self._hits / total if total > 0 else 0.0
+            return {
+                'size': len(self._cache),
+                'max_size': self._max_size,
+                'hits': self._hits,
+                'misses': self._misses,
+                'hit_rate': round(hit_rate, 3),
+                'ttl_seconds': self._ttl
+            }
+    
+    def clear(self) -> None:
+        """Clear all cache entries."""
+        with self._lock:
+            self._cache.clear()
+            self._hits = 0
+            self._misses = 0
+
+
+# Initialize forecast cache
+forecast_cache = ForecastCache(ttl_seconds=FORECAST_CACHE_TTL_SECONDS, max_size=FORECAST_CACHE_MAX_SIZE)
 
 
 # Initialize FastAPI app
@@ -521,10 +631,30 @@ def sagemaker_forecast(df: pd.DataFrame, horizon: int) -> Optional[pd.DataFrame]
 
 
 def make_forecast(df: pd.DataFrame, horizon: int) -> Tuple[pd.DataFrame, str]:
+    """Generate forecast with caching support."""
+    # Determine which method will be used
+    method = 'sagemaker-deepar' if SAGEMAKER_ENDPOINT_NAME else 'exponential-smoothing'
+    
+    # Check cache first
+    cached = forecast_cache.get(df.attrs.get('product_id', ''), df.attrs.get('warehouse_id', ''), 
+                                 horizon, df, method)
+    if cached is not None:
+        return cached, method + '-cached'
+    
+    # Generate forecast
     forecast = sagemaker_forecast(df, horizon)
     if forecast is not None:
-        return forecast, 'sagemaker-deepar'
-    return statistical_forecast(df, horizon), 'exponential-smoothing'
+        result = forecast
+        actual_method = 'sagemaker-deepar'
+    else:
+        result = statistical_forecast(df, horizon)
+        actual_method = 'exponential-smoothing'
+    
+    # Cache the result
+    forecast_cache.set(df.attrs.get('product_id', ''), df.attrs.get('warehouse_id', ''), 
+                       horizon, df, actual_method, result)
+    
+    return result, actual_method
 
 
 def calculate_reorder(product_id: str, warehouse_id: str, current_stock: int, daily_demand: pd.Series,
@@ -622,6 +752,9 @@ def _load_or_404(product_id: str, warehouse_id: str) -> pd.DataFrame:
         raise HTTPException(status_code=422, detail=str(e))
     if df.empty:
         raise HTTPException(status_code=404, detail="No historical data for this product/warehouse")
+    # Attach metadata for cache key generation
+    df.attrs['product_id'] = product_id
+    df.attrs['warehouse_id'] = warehouse_id
     return df
 
 
@@ -641,8 +774,9 @@ def _forecast_payload(forecast: pd.DataFrame, include_ci: bool) -> List[Dict[str
 
 @app.get('/health')
 def health():
+    cache_stats = forecast_cache.get_stats()
     return {'status': 'healthy', 'forecast_backend': 'sagemaker' if SAGEMAKER_ENDPOINT_NAME else 'statistical',
-            'model': BEDROCK_MODEL_ID}
+            'model': BEDROCK_MODEL_ID, 'forecast_cache': cache_stats}
 
 
 @app.post('/forecast')
@@ -654,6 +788,9 @@ def forecast(req: ForecastRequest):
         raise HTTPException(status_code=422, detail=str(e))
     total = float(result['mean'].sum())
     publish_cloudwatch_metric('ForecastsGenerated', 1)
+    # Track cache hit/miss
+    cache_stats = forecast_cache.get_stats()
+    publish_cloudwatch_metric('ForecastCacheHitRate', cache_stats['hit_rate'] * 100, 'Percent')
     store_in_opensearch('forecasts', {'product_id': req.product_id, 'warehouse_id': req.warehouse_id,
                                       'method': method, 'total_demand': total,
                                       'generated_at': datetime.utcnow().isoformat()})
@@ -714,6 +851,19 @@ def insights(req: InsightsRequest):
         logger.error(f"Insight generation failed: {e}")
         raise HTTPException(status_code=502, detail="Could not generate insights")
     return {**context, 'insights': narrative}
+
+
+@app.get('/cache/stats')
+def cache_stats():
+    """Return forecast cache statistics."""
+    return forecast_cache.get_stats()
+
+
+@app.post('/cache/clear')
+def clear_cache():
+    """Clear the forecast cache."""
+    forecast_cache.clear()
+    return {'status': 'cleared'}
 
 
 if __name__ == '__main__':

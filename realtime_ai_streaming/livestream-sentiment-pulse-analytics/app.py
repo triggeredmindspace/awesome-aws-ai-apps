@@ -27,6 +27,8 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, validator
 import uvicorn
 import bleach
+from PIL import Image
+import io
 
 
 # ==================== Structured Logging ====================
@@ -448,6 +450,8 @@ class InputValidator:
     Note: Regex-based injection detection is a secondary defense-in-depth measure.
     Primary defenses: parameterized queries for SQL, proper escaping for shell commands,
     and context-aware output encoding for XSS.
+    SQL injection detection has been removed as the application uses DynamoDB (NoSQL)
+    which is not vulnerable to SQL injection.
     """
     
     # Allowed HTML tags and attributes for sanitization
@@ -461,17 +465,6 @@ class InputValidator:
     UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
     
     # Dangerous patterns (improved for defense-in-depth)
-    SQL_INJECTION_PATTERNS = [
-        re.compile(r"(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b|\bDROP\b|\bCREATE\b|\bALTER\b|\bEXEC\b|\bEXECUTE\b|\bUNION\b|\bTRUNCATE\b|\bDECLARE\b|\bCAST\b|\bCONVERT\b)", re.IGNORECASE),
-        re.compile(r"(--|;--|/\*|\*/|#|--\+)", re.IGNORECASE),
-        re.compile(r"(\bOR\b\s+\d+\s*=\s*\d+|\bAND\b\s+\d+\s*=\s*\d+|\bOR\b\s+['\"]?\w+['\"]?\s*=\s*['\"]?\w+['\"]?)", re.IGNORECASE),
-        re.compile(r"(\bUNION\b.*\bSELECT\b)", re.IGNORECASE),
-        re.compile(r"(\bINTO\b\s+\bOUTFILE\b|\bINTO\b\s+\bDUMPFILE\b)", re.IGNORECASE),
-        re.compile(r"(\bLOAD_FILE\b\s*\()", re.IGNORECASE),
-        re.compile(r"(\bBENCHMARK\b\s*\()", re.IGNORECASE),
-        re.compile(r"(\bSLEEP\b\s*\()", re.IGNORECASE),
-    ]
-    
     XSS_PATTERNS = [
         re.compile(r'<script[^>]*>.*?</script>', re.IGNORECASE | re.DOTALL),
         re.compile(r'javascript:', re.IGNORECASE),
@@ -573,12 +566,6 @@ class InputValidator:
         Raises:
             ValueError: If injection pattern detected
         """
-        # SQL Injection
-        for pattern in cls.SQL_INJECTION_PATTERNS:
-            if pattern.search(value):
-                logger.warning("SQL injection pattern detected", extra={"field": field_name})
-                raise ValueError(f"{field_name} contains potentially malicious SQL patterns")
-        
         # XSS
         for pattern in cls.XSS_PATTERNS:
             if pattern.search(value):
@@ -752,15 +739,20 @@ RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "100"))
 RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))  # seconds
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"
 
+# Bedrock token-based rate limiting (replaces request-based)
+BEDROCK_RATE_LIMIT_TOKENS = int(os.getenv("BEDROCK_RATE_LIMIT_TOKENS", "50000"))
+BEDROCK_RATE_LIMIT_WINDOW = int(os.getenv("BEDROCK_RATE_LIMIT_WINDOW", "60"))
+
+# Image upload limits
+MAX_IMAGE_BASE64_LENGTH = int(os.getenv("MAX_IMAGE_BASE64_LENGTH", "15000000"))  # ~11MB decoded
+MAX_IMAGE_DIMENSION = int(os.getenv("MAX_IMAGE_DIMENSION", "4096"))  # max width/height in pixels
+
 
 # ==================== Rate Limiter Instances ====================
 # Global rate limiter for API endpoints
 api_rate_limiter = RateLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW)
-# Stricter rate limiter for Bedrock calls (cost control)
-bedrock_rate_limiter = RateLimiter(
-    int(os.getenv("BEDROCK_RATE_LIMIT_REQUESTS", "20")),
-    int(os.getenv("BEDROCK_RATE_LIMIT_WINDOW", "60"))
-)
+# Token-based rate limiter for Bedrock calls (cost control)
+bedrock_rate_limiter = RateLimiter(BEDROCK_RATE_LIMIT_TOKENS, BEDROCK_RATE_LIMIT_WINDOW)
 
 
 # ==================== Claude on Bedrock ====================
@@ -805,6 +797,38 @@ class ClaudeSentimentAnalyzer:
             raise ValueError("Model response did not contain JSON")
         return json.loads(match.group(0))
 
+    @staticmethod
+    def _extract_text_from_response(response) -> str:
+        """Extract text content from Anthropic response, handling various response structures."""
+        content = getattr(response, 'content', None)
+        if content is None:
+            raise ValueError("Response missing content attribute")
+        
+        # Handle string content (unlikely but possible in some versions/mocks)
+        if isinstance(content, str):
+            return content
+        
+        # Handle iterable content (list of ContentBlock objects)
+        try:
+            text_parts = []
+            for block in content:
+                # Get block type safely (handles both objects and dicts)
+                block_type = getattr(block, 'type', None)
+                if block_type is None and isinstance(block, dict):
+                    block_type = block.get('type')
+                
+                if block_type == 'text':
+                    # Get text content safely
+                    block_text = getattr(block, 'text', None)
+                    if block_text is None and isinstance(block, dict):
+                        block_text = block.get('text')
+                    if block_text:
+                        text_parts.append(str(block_text))
+            return "".join(text_parts)
+        except TypeError:
+            # content is not iterable
+            raise ValueError("Response content is not iterable and not a string")
+
     def analyze(self, texts: List[str]) -> Dict[str, Any]:
         numbered = "\n".join(f"{i}. {t}" for i, t in enumerate(texts))
         response = self.client.messages.create(
@@ -814,33 +838,13 @@ class ClaudeSentimentAnalyzer:
             output_config={"effort": "low"},
             messages=[{"role": "user", "content": f"<messages>\n{numbered}\n</messages>"}],
         )
-        stop_reason = getattr(response, 'stop_reason', None)
+        # Handle SDK version differences: stop_reason vs stopReason
+        stop_reason = getattr(response, 'stop_reason', getattr(response, 'stopReason', None))
         if stop_reason == "refusal":
             raise RuntimeError("Claude declined to analyze this content")
         
         # Safely extract text from response content with defensive checks
-        content = getattr(response, 'content', None)
-        if content is None:
-            raise ValueError("Response missing content attribute")
-        
-        # Handle case where content might be a string
-        if isinstance(content, str):
-            text = content
-        else:
-            # Iterate over content blocks safely
-            text_parts = []
-            try:
-                for block in content:
-                    # Use getattr to safely access attributes
-                    block_type = getattr(block, 'type', '')
-                    if block_type == "text":
-                        block_text = getattr(block, 'text', '')
-                        if block_text:
-                            text_parts.append(block_text)
-            except TypeError:
-                # content is not iterable
-                raise ValueError("Response content is not iterable")
-            text = "".join(text_parts)
+        text = self._extract_text_from_response(response)
         
         parsed = self._extract_json(text)
         results = []
@@ -935,16 +939,27 @@ class SentimentService:
             self.streams[stream_id] = StreamState(stream_id)
         return self.streams[stream_id]
 
+    @staticmethod
+    def _estimate_tokens(texts: List[str]) -> int:
+        """Estimate token usage for a batch of texts (input + output)."""
+        # Rough heuristic: 1 token ≈ 4 characters for English
+        input_chars = sum(len(t) for t in texts)
+        estimated_input_tokens = max(1, input_chars // 4)
+        # Output: each text yields a JSON object ~100 tokens
+        estimated_output_tokens = len(texts) * 100
+        return estimated_input_tokens + estimated_output_tokens
+
     async def ingest(self, stream_id: str, source: str, texts: List[str]) -> Dict[str, Any]:
-        # Apply Bedrock rate limiting
+        # Apply Bedrock rate limiting per stream with token-based cost
         if RATE_LIMIT_ENABLED:
-            # Use a global rate limiter with fixed cost per request (1)
-            # to avoid per-stream bucket sharing and inaccurate token estimation
-            allowed, metadata = await bedrock_rate_limiter.acquire("bedrock:global", 1)
+            # Estimate token cost for this batch
+            estimated_tokens = self._estimate_tokens(texts)
+            # Use per-stream rate limiting key for fair sharing
+            allowed, metadata = await bedrock_rate_limiter.acquire(f"bedrock:{stream_id}", estimated_tokens)
             if not allowed:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Bedrock rate limit exceeded. Please slow down.",
+                    detail="Bedrock token rate limit exceeded. Please slow down.",
                     headers=bedrock_rate_limiter.get_headers(metadata)
                 )
         
@@ -1012,7 +1027,18 @@ class TextIngestRequest(BaseModel):
 
 
 class FrameAnalysisRequest(BaseModel):
-    image_base64: str = Field(..., description="JPEG/PNG frame, base64-encoded")
+    image_base64: str = Field(..., description="JPEG/PNG frame, base64-encoded", max_length=MAX_IMAGE_BASE64_LENGTH)
+
+    @validator('image_base64')
+    def validate_base64(cls, v):
+        if not v:
+            raise ValueError("image_base64 cannot be empty")
+        # Basic base64 format validation
+        try:
+            base64.b64decode(v, validate=True)
+        except Exception:
+            raise ValueError("image_base64 is not valid base64")
+        return v
 
 
 api_key_header = APIKeyHeader(name="x-api-key", auto_error=False)
@@ -1049,6 +1075,23 @@ async def rate_limit_dependency(request: Request, api_key: Optional[str] = Secur
             detail="Rate limit exceeded. Please slow down.",
             headers=api_rate_limiter.get_headers(metadata)
         )
+
+
+# Request size limit middleware
+@app.middleware("http")
+async def limit_request_size(request: Request, call_next):
+    """Limit request body size to prevent DoS via large uploads."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        content_length = int(content_length)
+        # Limit to 20MB for frame uploads (base64 adds ~33% overhead)
+        max_size = 20 * 1024 * 1024  # 20MB
+        if content_length > max_size:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"Request body too large. Maximum size is {max_size} bytes."}
+            )
+    return await call_next(request)
 
 
 service = SentimentService()
@@ -1155,6 +1198,28 @@ async def analyze_frame(stream_id: str, body: FrameAnalysisRequest):
         image = base64.b64decode(body.image_base64, validate=True)
     except Exception:
         raise HTTPException(status_code=400, detail="image_base64 is not valid base64")
+    
+    # Validate image dimensions and format
+    try:
+        img = Image.open(io.BytesIO(image))
+        img.verify()  # Verify it's a valid image
+        # Reopen after verify (verify() closes the file)
+        img = Image.open(io.BytesIO(image))
+        width, height = img.size
+        if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image dimensions exceed maximum allowed ({MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION})"
+            )
+        # Check format
+        if img.format not in ("JPEG", "PNG"):
+            raise HTTPException(status_code=400, detail="Only JPEG and PNG images are supported")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning("Invalid image format", extra={"error": str(e)})
+        raise HTTPException(status_code=400, detail="Invalid image format")
+    
     rekognition = AWSClientManager.get_client("rekognition", AWS_REGION)
     resp = await AWSClientManager.execute_with_backoff(
         rekognition.detect_faces, Image={"Bytes": image}, Attributes=["ALL"])
@@ -1178,9 +1243,14 @@ async def stream_socket(websocket: WebSocket, stream_id: str):
     if not InputValidator.ALPHANUMERIC_PATTERN.match(stream_id):
         await websocket.close(code=1008)
         return
-    # Use query parameter for API key to avoid header logging
-    api_key = websocket.query_params.get("api_key", "")
-    if API_KEY and not hmac.compare_digest(api_key, API_KEY):
+    # Extract API key from Sec-WebSocket-Protocol subprotocol (format: "api-key.<key>")
+    subprotocols = websocket.scope.get('subprotocols', [])
+    api_key = None
+    for proto in subprotocols:
+        if proto.startswith('api-key.'):
+            api_key = proto[8:]  # remove 'api-key.' prefix
+            break
+    if API_KEY and not hmac.compare_digest(api_key or "", API_KEY):
         await websocket.close(code=1008)
         return
     await websocket.accept()
